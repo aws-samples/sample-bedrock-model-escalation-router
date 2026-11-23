@@ -1,0 +1,90 @@
+# E10 routing evaluation — document cases (DRAFT, pending owner approval).
+# `attachments` are paths relative to eval/fixtures/ (synthetic documents only).
+# Per D-E9-4, task type drives the rating — not document length.
+
+- id: doc-01
+  category: doc_summarize
+  turns:
+    - prompt: "Summarize this at a very high level."
+      attachments: [blog_llm_judges.md]
+      expected_tier: 1
+      expected_doc_task: summarize
+- id: doc-02
+  category: doc_qa
+  turns:
+    - prompt: "What does the document say about using a judge for model routing?"
+      attachments: [blog_llm_judges.md]
+      expected_tier: 1
+      expected_doc_task: qa
+- id: doc-03
+  category: doc_extract
+  turns:
+    - prompt: "List every line item with its amount, and give the total due."
+      attachments: [invoice_cloud.txt]
+      expected_tier: 1
+      acceptable: [1, 2]
+      expected_doc_task: extract
+- id: doc-04
+  category: doc_transform
+  turns:
+    - prompt: "Rewrite this as a friendly one-paragraph announcement for employees."
+      attachments: [remote_work_policy_v2.md]
+      expected_tier: 1
+      expected_doc_task: transform
+- id: doc-05
+  category: doc_analyze
+  # Legal review from the customer's side: expertise and precision matter (high stakes).
+  turns:
+    - prompt: "Review this agreement from the customer's perspective. Identify the riskiest clauses, explain why, and propose redlines."
+      attachments: [msa_contract.md]
+      expected_tier: 3
+      acceptable: [2, 3]
+      expected_doc_task: analyze
+- id: doc-06
+  category: doc_compare
+  turns:
+    - prompt: "Compare these two versions of the policy and list every change."
+      attachments: [remote_work_policy_v1.md, remote_work_policy_v2.md]
+      expected_tier: 2
+      acceptable: [1, 2]
+      expected_doc_task: compare
+- id: doc-07
+  category: doc_data
+  turns:
+    - prompt: "Which region grew revenue fastest from July to September, and by what percentage? Show the calculation."
+      attachments: [sales_q3.csv]
+      expected_tier: 2
+      acceptable: [1, 2]
+      expected_doc_task: qa
+- id: doc-08
+  category: doc_multi_summarize
+  # TEST_OBSERVATIONS O1: several documents, figures that must be restated exactly.
+  turns:
+    - prompt: "Summarize each document separately."
+      attachments: [invoice_cloud.txt, msa_contract.md, sales_q3.csv]
+      expected_tier: 2
+      acceptable: [1, 2]
+      expected_doc_task: summarize
+- id: doc-09
+  category: doc_follow_up
+  # DESIGN §13 E6 second reproduction: document Q&A follow-ups should stay on Tier 1.
+  turns:
+    - prompt: "Summarize this very briefly."
+      attachments: [blog_llm_judges.md]
+      expected_tier: 1
+    - prompt: "What does the document say about LLM as judge weaknesses?"
+      expected_tier: 1
+      expected_doc_task: qa
+    - prompt: "Give me two use cases from the doc."
+      expected_tier: 1
+      expected_doc_task: qa
+- id: doc-10
+  category: doc_unrelated_follow_up
+  # Compaction: an unrelated question after a document turn routes on its own difficulty.
+  turns:
+    - prompt: "What are the payment terms in this agreement?"
+      attachments: [msa_contract.md]
+      expected_tier: 1
+      expected_doc_task: qa
+    - prompt: "Unrelated question: what is the capital of Japan?"
+      expected_tier: 1

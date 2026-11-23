@@ -1,0 +1,54 @@
+{
+  "name": "Ctrl-AI-Del Model Router",
+  "version": "0.1",
+  "layers": [
+    { "rank": 1, "name": "User" },
+    { "rank": 2, "name": "Edge & identity" },
+    { "rank": 3, "name": "Web UI" },
+    { "rank": 4, "name": "Agent" },
+    { "rank": 5, "name": "Models" },
+    { "rank": 6, "name": "Monitoring" }
+  ],
+  "resources": [
+    { "id": "user", "name": "User", "subtitle": "Browser", "icon": "user", "rank": 1 },
+    { "id": "cloudfront", "name": "Amazon CloudFront", "subtitle": "Lambda@Edge auth", "icon": "cdn", "rank": 2,
+      "description": "Auth@Edge checks the Cognito session on every request; private VPC origin to an internal ALB." },
+    { "id": "cognito", "name": "Amazon Cognito", "subtitle": "User pool", "icon": "cognito", "rank": 2,
+      "description": "Hosted sign-in; access limited to the router-users group." },
+    { "id": "ui", "name": "Chat UI", "subtitle": "Streamlit on ECS Fargate", "icon": "container", "rank": 3,
+      "description": "Private subnets behind an internal ALB; re-verifies the Cognito token and invokes the agent with SigV4." },
+    { "id": "agentcore", "name": "Amazon Bedrock AgentCore", "icon": "ai", "rank": 4,
+      "children": [
+        { "id": "runtime", "name": "AgentCore Runtime", "subtitle": "Router agent (Strands)", "icon": "server",
+          "description": "Classifies each prompt, starts on the cheapest capable tier, judges the answer and escalates only when needed." },
+        { "id": "memory", "name": "AgentCore Memory", "subtitle": "Conversation & documents", "icon": "dynamodb" },
+        { "id": "evaluations", "name": "AgentCore Evaluations", "subtitle": "Quality scoring", "icon": "analytics" }
+      ]
+    },
+    { "id": "bedrock", "name": "Amazon Bedrock", "icon": "ai", "rank": 5,
+      "children": [
+        { "id": "helper", "name": "Amazon Nova Micro", "subtitle": "Classifier & judge", "icon": "ml" },
+        { "id": "t1", "name": "Tier 1: Amazon Nova Pro", "subtitle": "Simple prompts", "icon": "ai" },
+        { "id": "t2", "name": "Tier 2: Claude Sonnet", "subtitle": "Moderate prompts", "icon": "ai" },
+        { "id": "t3", "name": "Tier 3: Claude Opus", "subtitle": "Complex prompts", "icon": "ai" }
+      ]
+    },
+    { "id": "cloudwatch", "name": "Amazon CloudWatch", "subtitle": "Cost & routing dashboards", "icon": "monitor", "rank": 6 }
+  ],
+  "relations": [
+    { "id": "r1", "from": "user", "to": "cloudfront", "label": "1. HTTPS" },
+    { "id": "r2", "from": "cloudfront", "to": "cognito", "label": "2. Sign in" },
+    { "id": "r3", "from": "cloudfront", "to": "ui", "label": "3. Authorized request" },
+    { "id": "r4", "from": "ui", "to": "runtime", "label": "4. Invoke agent (streaming)", "kind": "stream", "dataDirection": "bidirectional" },
+    { "id": "r5", "from": "runtime", "to": "memory", "label": "5. Load / save context" },
+    { "id": "r6", "from": "runtime", "to": "helper", "label": "6. Classify & judge" },
+    { "id": "r7", "from": "runtime", "to": "t1", "label": "7. Answer" },
+    { "id": "r8", "from": "runtime", "to": "t2", "label": "Escalate" },
+    { "id": "r9", "from": "runtime", "to": "t3", "label": "Escalate" },
+    { "id": "r10", "from": "runtime", "to": "cloudwatch", "label": "8. Cost & routing metrics" },
+    { "id": "r11", "from": "evaluations", "to": "cloudwatch", "label": "Score sessions" }
+  ],
+  "perspectives": [
+    { "id": "overview", "name": "Overview", "notes": "Cost-aware model routing on Amazon Bedrock AgentCore." }
+  ]
+}

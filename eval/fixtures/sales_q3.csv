@@ -1,0 +1,13 @@
+region,month,revenue_usd,new_customers,churned_customers
+North America,2026-07,1240000,38,9
+North America,2026-08,1295000,41,11
+North America,2026-09,1362000,44,8
+Europe,2026-07,860000,25,7
+Europe,2026-08,842000,22,10
+Europe,2026-09,905000,29,6
+Asia Pacific,2026-07,410000,18,3
+Asia Pacific,2026-08,468000,24,4
+Asia Pacific,2026-09,533000,27,5
+Latin America,2026-07,190000,9,2
+Latin America,2026-08,184000,7,4
+Latin America,2026-09,201000,10,2

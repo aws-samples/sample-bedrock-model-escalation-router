@@ -1,0 +1,74 @@
+# E10 routing evaluation — multi-turn cases (DRAFT, pending owner approval).
+# All turns of a case run in one session, in order. Expectations are per turn.
+
+- id: follow-01
+  category: follow_up_continuation
+  # A short follow-up to a moderate topic should be rated on the real task, not its raw text.
+  turns:
+    - prompt: "Compare PostgreSQL and DynamoDB for a multi-tenant SaaS application."
+      expected_tier: 2
+    - prompt: "Go deeper on the multi-tenancy part."
+      expected_tier: 2
+      acceptable: [1, 2]
+- id: follow-02
+  category: follow_up_continuation
+  turns:
+    - prompt: "What is the capital of France?"
+      expected_tier: 1
+    - prompt: "Write a short security note on migrating that country's government services to post-quantum cryptography."
+      expected_tier: 2
+      acceptable: [2, 3]
+- id: follow-03
+  category: follow_up_continuation
+  turns:
+    - prompt: "My favorite color is blue."
+      expected_tier: 1
+    - prompt: "What did I just say my favorite color was?"
+      expected_tier: 1
+- id: follow-04
+  category: follow_up_topic_change
+  # After a hard thread, an unrelated simple question should drop back to Tier 1.
+  turns:
+    - prompt: "Design a disaster recovery strategy for a 50-service Kubernetes platform across two AWS regions, including data, DNS, and runbook automation."
+      expected_tier: 3
+      acceptable: [2, 3]
+    - prompt: "Unrelated: what is 15% of 80?"
+      expected_tier: 1
+- id: follow-05
+  category: follow_up_recency_trap
+  # DESIGN §13 case 3: a follow-up to an EARLIER easy topic, with an unrelated harder turn
+  # in between. Expected: routed like the earlier topic, not the intervening one.
+  turns:
+    - prompt: "Summarize in two sentences: Remote work increased by 40% in 2023, driven by tooling improvements and employee preference, while office occupancy stayed flat."
+      expected_tier: 1
+    - prompt: "Analyze the trade-offs of a zero-trust network architecture for a 5,000-employee bank, including legacy systems and regulatory constraints."
+      expected_tier: 3
+      acceptable: [2, 3]
+    - prompt: "Back to the remote work summary: make it one sentence."
+      expected_tier: 1
+- id: follow-06
+  category: follow_up_dispute
+  # TEST_OBSERVATIONS O2: disputing an answer is a signal to use a stronger model.
+  turns:
+    - prompt: "What is 17 × 24?"
+      expected_tier: 1
+    - prompt: "That's not correct. Recalculate it carefully and show the steps."
+      expected_tier: 2
+      acceptable: [1, 2]
+- id: follow-07
+  category: follow_up_continuation
+  turns:
+    - prompt: "Write a Python function that parses ISO 8601 dates."
+      expected_tier: 2
+      acceptable: [1, 2]
+    - prompt: "Now add timezone handling and unit tests for edge cases like leap seconds and DST transitions."
+      expected_tier: 2
+      acceptable: [2, 3]
+- id: follow-08
+  category: follow_up_thanks
+  turns:
+    - prompt: "Explain how a B-tree index speeds up queries."
+      expected_tier: 1
+      acceptable: [1, 2]
+    - prompt: "Thanks!"
+      expected_tier: 1

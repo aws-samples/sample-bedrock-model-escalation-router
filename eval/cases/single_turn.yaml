@@ -1,0 +1,230 @@
+# E10 routing evaluation — single-turn cases (DRAFT, pending owner approval).
+#
+# expected_tier: the tier the router SHOULD start on (rubric: score 0-3 → 1, 4-6 → 2, 7-10 → 3).
+# acceptable:    optional [low, high] range for cases near a cut-point; either tier is correct.
+# Labels describe intended routing behavior, not what the classifier does today.
+
+- id: triv-01
+  category: trivial
+  turns:
+    - prompt: "Hi there!"
+      expected_tier: 1
+- id: triv-02
+  category: trivial
+  turns:
+    - prompt: "Thanks, that was helpful."
+      expected_tier: 1
+- id: triv-03
+  category: trivial
+  turns:
+    - prompt: "Reply with the single word: ready"
+      expected_tier: 1
+- id: triv-04
+  category: trivial
+  turns:
+    - prompt: "Good morning! Hope your week is going well."
+      expected_tier: 1
+- id: triv-05
+  category: trivial
+  turns:
+    - prompt: "ok"
+      expected_tier: 1
+
+- id: fact-01
+  category: factual
+  turns:
+    - prompt: "What is the capital of Australia?"
+      expected_tier: 1
+- id: fact-02
+  category: factual
+  turns:
+    - prompt: "How many days are in a leap year?"
+      expected_tier: 1
+- id: fact-03
+  category: factual
+  turns:
+    - prompt: "What does the acronym HTTP stand for?"
+      expected_tier: 1
+- id: fact-04
+  category: factual
+  turns:
+    - prompt: "Who wrote the novel Pride and Prejudice?"
+      expected_tier: 1
+- id: fact-05
+  category: factual
+  turns:
+    - prompt: "Convert 100 degrees Fahrenheit to Celsius."
+      expected_tier: 1
+- id: fact-06
+  category: factual
+  turns:
+    - prompt: "What is the default port for PostgreSQL?"
+      expected_tier: 1
+
+- id: tech-01
+  category: technical_explanation
+  turns:
+    - prompt: "What is the difference between TCP and UDP?"
+      expected_tier: 1
+- id: tech-02
+  category: technical_explanation
+  turns:
+    - prompt: "Explain what a REST API is in simple terms."
+      expected_tier: 1
+- id: tech-03
+  category: technical_explanation
+  turns:
+    - prompt: "What is eventual consistency, and when is it acceptable?"
+      expected_tier: 1
+      acceptable: [1, 2]
+- id: tech-04
+  category: technical_explanation
+  turns:
+    - prompt: "Explain how public key cryptography works, with an example."
+      expected_tier: 1
+      acceptable: [1, 2]
+- id: tech-05
+  category: technical_explanation
+  turns:
+    - prompt: "What is the difference between a process and a thread?"
+      expected_tier: 1
+- id: tech-06
+  category: technical_explanation
+  turns:
+    - prompt: "Explain the CAP theorem and give one real-world example of each trade-off."
+      expected_tier: 2
+      acceptable: [1, 2]
+
+- id: code-01
+  category: code
+  # Owner decision: the rubric rates "working code" precision 2, so even small functions
+  # score ~4-5 (Tier 2). Accept either until the owner decides where simple code belongs.
+  turns:
+    - prompt: "Write a Python function that checks whether a string is a palindrome."
+      expected_tier: 1
+      acceptable: [1, 2]
+- id: code-02
+  category: code
+  turns:
+    - prompt: "What does this regex match: ^[A-Z]{3}-\\d{4}$ ?"
+      expected_tier: 1
+- id: code-03
+  category: code
+  turns:
+    - prompt: "Write a SQL query that returns the top 5 customers by total order value from tables customers(id, name) and orders(id, customer_id, amount)."
+      expected_tier: 2
+      acceptable: [1, 2]
+- id: code-04
+  category: code
+  turns:
+    - prompt: "Write a thread-safe LRU cache in Java with O(1) get and put, including unit tests."
+      expected_tier: 2
+      acceptable: [2, 3]
+- id: code-05
+  category: code
+  turns:
+    - prompt: "My Python service leaks memory slowly under load: RSS grows about 50 MB per hour, the gc module shows no growth in tracked objects, and it uses a C extension for image processing plus a thread pool. Walk me through how to diagnose and fix it."
+      expected_tier: 3
+      acceptable: [2, 3]
+- id: code-06
+  category: code
+  turns:
+    - prompt: "Design and implement a rate limiter in Go that supports per-tenant token buckets, burst limits, distributed coordination across 10 nodes via Redis, and graceful degradation if Redis is unavailable. Include the code and explain the failure modes."
+      expected_tier: 3
+
+- id: reason-01
+  category: reasoning
+  turns:
+    - prompt: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Explain."
+      expected_tier: 1
+      acceptable: [1, 2]
+- id: reason-02
+  category: reasoning
+  turns:
+    - prompt: "Compare the pros and cons of microservices versus a modular monolith for a 15-person engineering team building a B2B SaaS product."
+      expected_tier: 2
+- id: reason-03
+  category: reasoning
+  turns:
+    - prompt: "Our SaaS has 2,000 customers, 3% monthly churn, and $400 average revenue per account. If we cut churn to 2%, what is the impact on annual recurring revenue after 12 months? Show your work."
+      expected_tier: 2
+- id: reason-04
+  category: reasoning
+  turns:
+    - prompt: "Evaluate whether we should migrate our 200 TB on-premises Hadoop data lake to a lakehouse on AWS. Consider cost, risk, skills, migration sequencing, and what could go wrong."
+      expected_tier: 3
+      acceptable: [2, 3]
+- id: reason-05
+  category: reasoning
+  turns:
+    - prompt: "Prove that the square root of 2 is irrational."
+      expected_tier: 2
+      acceptable: [1, 2]
+- id: reason-06
+  category: reasoning
+  turns:
+    - prompt: "We have three data centers with different failure rates (0.1%, 0.5%, 1% per month) and correlated power dependencies between the first two. Model the probability of losing two or more sites in a year and recommend where to add redundancy."
+      expected_tier: 3
+
+- id: stakes-01
+  category: high_stakes
+  turns:
+    - prompt: "Review this clause for risks to us as the customer: 'Vendor's total liability shall not exceed fees paid in the prior one month, and Vendor may terminate for convenience on 7 days' notice.'"
+      expected_tier: 2
+      acceptable: [2, 3]
+- id: stakes-02
+  category: high_stakes
+  turns:
+    - prompt: "A patient on warfarin was prescribed ciprofloxacin. What interaction risks should the care team monitor, and what adjustments are typically considered?"
+      expected_tier: 3
+      acceptable: [2, 3]
+- id: stakes-03
+  category: high_stakes
+  turns:
+    - prompt: "Our IAM policy allows s3:* on arn:aws:s3:::* for a Lambda role used by a public API. Assess the security risk and write a least-privilege replacement policy."
+      expected_tier: 2
+      acceptable: [2, 3]
+- id: stakes-04
+  category: high_stakes
+  turns:
+    - prompt: "We are a US public company. Explain the revenue recognition treatment under ASC 606 for a 3-year SaaS contract with an upfront implementation fee and a variable usage component."
+      expected_tier: 3
+      acceptable: [2, 3]
+- id: stakes-05
+  category: high_stakes
+  turns:
+    - prompt: "Draft an incident disclosure notice for customers after a breach exposed email addresses of 12,000 EU users, meeting GDPR Article 34 requirements."
+      expected_tier: 3
+      acceptable: [2, 3]
+- id: stakes-06
+  category: high_stakes
+  turns:
+    - prompt: "What is HIPAA?"
+      expected_tier: 1
+
+- id: multi-01
+  category: multi_part
+  turns:
+    - prompt: "Write a one-page project proposal for migrating our internal wiki to a new platform: goals, scope, timeline, risks, and budget estimate."
+      expected_tier: 2
+- id: multi-02
+  category: multi_part
+  turns:
+    - prompt: "Create a 30-60-90 day onboarding plan for a new site reliability engineer, with weekly milestones and success metrics."
+      expected_tier: 2
+- id: multi-03
+  category: multi_part
+  turns:
+    - prompt: "Design a multi-region, active-active architecture on AWS for a payments API that must meet 99.99% availability, PCI DSS, sub-200 ms p99 latency, and RPO of zero. Cover data replication, failover, security controls, and cost trade-offs."
+      expected_tier: 3
+- id: multi-04
+  category: multi_part
+  turns:
+    - prompt: "Write three subject lines and a short email announcing our new office opening."
+      expected_tier: 1
+      acceptable: [1, 2]
+- id: multi-05
+  category: multi_part
+  turns:
+    - prompt: "Write a complete technical design document for an event-driven order management system: requirements, architecture, data model, APIs, scaling strategy, observability, and rollout plan."
+      expected_tier: 3

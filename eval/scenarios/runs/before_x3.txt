@@ -1,0 +1,79 @@
+
+=== doc → unrelated: healthy eating (reported)
+    prompt: 'what should I eat to stay healthy?'
+    run 1: Nova Pro | classify raw:3HT in-context:0T | judge [] | docs {'full': [], 'cards': []} | $0.001474
+    run 2: Nova Pro | classify raw:3HT in-context:0T | judge [] | docs {'full': [], 'cards': []} | $0.00156
+    run 3: Nova Pro | classify raw:3HT in-context:1T | judge [] | docs {'full': [], 'cards': []} | $0.001234
+
+=== doc → unrelated: capital
+    prompt: 'What is the capital of Japan?'
+    run 1: Nova Pro | classify raw:0T | judge [] | docs {'full': [], 'cards': []} | $0.001573
+    run 2: Nova Pro | classify raw:0T | judge [] | docs {'full': [], 'cards': []} | $0.000398
+    run 3: Nova Pro | classify raw:0T | judge [] | docs {'full': [], 'cards': []} | $0.000536
+
+=== doc → related follow-up
+    prompt: 'What does the agreement say about payment terms?'
+    run 1: Claude Sonnet 4.6 | classify raw:4H in-context:4H | judge [0.7] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.005721
+    run 2: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:4H in-context:4H | judge [0.6] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.035166
+           rejected: The answer provides a detailed summary of the payment terms but includes unsupported claims about risks and negotiation points.
+    run 3: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:4H in-context:4HT | judge [0.65] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.04529
+           rejected: The answer provides a detailed summary of payment terms but includes unsupported claims about liability caps not applying to customer payment obligati
+
+=== doc → thanks
+    prompt: 'thanks!'
+    run 1: Nova Pro | classify raw:5H in-context:1H | judge [0.85] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.001799
+    run 2: Nova Pro | classify raw:5H in-context:1H | judge [0.85] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.001582
+    run 3: Nova Pro | classify raw:5H in-context:1H | judge [0.95] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.001798
+
+=== hard text → unrelated simple
+    prompt: 'what should I eat to stay healthy?'
+    run 1: Claude Sonnet 4.6 | classify raw:4 | judge [0.95] | docs None | $0.008543
+    run 2: Claude Sonnet 4.6 | classify raw:4 | judge [0.95] | docs None | $0.005777
+    run 3: Claude Sonnet 4.6 | classify raw:4 | judge [0.95] | docs None | $0.006556
+
+=== hard text → real follow-up
+    prompt: 'go deeper on the idempotency part'
+    run 1: Claude Sonnet 4.6 | classify raw:5 in-context:4H | judge [0.95] | docs None | $0.064702
+    run 2: Claude Sonnet 4.6 | classify raw:5 in-context:5H | judge [0.95] | docs None | $0.076926
+    run 3: Claude Sonnet 4.6 | classify raw:4 in-context:5H | judge [0.95] | docs None | $0.060372
+
+=== transform → no-work reply (reported)
+    prompt: 'No. Ok thanks'
+    run 1: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:1H in-context:5H | judge [0.2] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.047141
+           rejected: The answer does not address the request to convert the agreement into slides for a presentation.
+    run 2: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:1H in-context:5H | judge [0.0] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.019556
+           rejected: The answer does not address the request to convert the agreement into slides for a presentation.
+    run 3: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:1H in-context:5H | judge [0.0] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.021056
+           rejected: The answer does not address the user's request to convert the agreement into slides for a presentation.
+
+=== invoice → quick lookup (must stay judged)
+    prompt: "what's the total due?"
+    run 1: Nova Pro | classify raw:2H in-context:3H | judge [1.0] | docs {'full': ['invoice_cloud.txt'], 'cards': []} | $0.000847
+    run 2: Nova Pro | classify raw:2H in-context:3H | judge [1.0] | docs {'full': ['invoice_cloud.txt'], 'cards': []} | $0.000598
+    run 3: Nova Pro | classify raw:3H in-context:3H | judge [1.0] | docs {'full': ['invoice_cloud.txt'], 'cards': []} | $0.000734
+
+=== doc → explain a concept from the doc
+    prompt: 'explain the liability cap from the doc'
+    run 1: Claude Sonnet 4.6 | classify raw:5H in-context:4H | judge [0.85] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.006875
+    run 2: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:4H in-context:4H | judge [0.55] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.069677
+           rejected: The answer provides a detailed explanation of the liability cap, but it includes unsupported claims and suggestions that are not directly derived from
+    run 3: Claude Sonnet 4.6 → Claude Opus 4.8 | classify raw:5H in-context:4H | judge [0.5] | docs {'full': ['msa_contract.md'], 'cards': []} | $0.068073
+           rejected: The answer provides a detailed explanation of the liability cap, but it includes unsupported claims and goes beyond the scope of the request.
+
+=== hard bug → 'fix it' (must stay high)
+    prompt: 'fix it'
+    run 1: Claude Opus 4.8 | classify raw:0T in-context:9H | judge [] | docs None | $0.102408
+    run 2: Claude Opus 4.8 | classify raw:0T in-context:9H | judge [] | docs None | $0.132783
+    run 3: Claude Opus 4.8 | classify raw:0T in-context:9H | judge [] | docs None | $0.127983
+
+=== Summary (per scenario: answering paths across runs, average cost)
+  doc → unrelated: healthy eating (reported)    $0.0014  | Nova Pro ; Nova Pro ; Nova Pro
+  doc → unrelated: capital                      $0.0008  | Nova Pro ; Nova Pro ; Nova Pro
+  doc → related follow-up                       $0.0287  | Claude Sonnet 4.6 ; Claude Sonnet 4.6 → Claude Opus 4.8 ; Claude Sonnet 4.6 → Claude Opus 4.8
+  doc → thanks                                  $0.0017  | Nova Pro ; Nova Pro ; Nova Pro
+  hard text → unrelated simple                  $0.0070  | Claude Sonnet 4.6 ; Claude Sonnet 4.6 ; Claude Sonnet 4.6
+  hard text → real follow-up                    $0.0673  | Claude Sonnet 4.6 ; Claude Sonnet 4.6 ; Claude Sonnet 4.6
+  transform → no-work reply (reported)          $0.0293  | Claude Sonnet 4.6 → Claude Opus 4.8 ; Claude Sonnet 4.6 → Claude Opus 4.8 ; Claude Sonnet 4.6 → Claude Opus 4.8
+  invoice → quick lookup (must stay judged)     $0.0007  | Nova Pro ; Nova Pro ; Nova Pro
+  doc → explain a concept from the doc          $0.0482  | Claude Sonnet 4.6 ; Claude Sonnet 4.6 → Claude Opus 4.8 ; Claude Sonnet 4.6 → Claude Opus 4.8
+  hard bug → 'fix it' (must stay high)          $0.1211  | Claude Opus 4.8 ; Claude Opus 4.8 ; Claude Opus 4.8

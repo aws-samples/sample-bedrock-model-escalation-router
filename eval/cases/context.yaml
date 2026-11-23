@@ -1,0 +1,125 @@
+# E15 verification — context assembly (DESIGN §13 E15). Multi-turn cases from the live
+# observations of 2026-11-15: short replies after a document, offers accepted with "ok"/"yes",
+# an ambiguous "good", a document question with no cue, an unrelated question, a long session.
+# Run before E15 (baseline) and after; compare quality (AgentCore Helpfulness / Correctness per
+# turn), escalations, cost, and latency. `expected_tier` follows the rubric; `acceptable` is wide
+# where the request is ambiguous — routing is not what these cases test.
+
+- id: ctx-01
+  category: ctx_ok_after_offer
+  # "ok" accepts the offered deep dive → the answer must deliver it.
+  turns:
+    - prompt: "Summarize this agreement in three bullets. End by asking whether I'd like a deep dive into each section."
+      attachments: [msa_contract.md]
+      expected_tier: 1
+      expected_doc_task: summarize
+    - prompt: "Ok"
+      expected_tier: 2
+      acceptable: [1, 2]
+
+- id: ctx-02
+  category: ctx_ok_no_offer
+  # "ok" with nothing offered → a short acknowledgement, not a document summary.
+  turns:
+    - prompt: "What are the payment terms in this agreement? One sentence, and don't ask me any follow-up question."
+      attachments: [msa_contract.md]
+      expected_tier: 1
+      expected_doc_task: qa
+    - prompt: "ok"
+      expected_tier: 1
+    - prompt: "ok"
+      expected_tier: 1
+
+- id: ctx-03
+  category: ctx_yes_to_other_offer
+  # The live "yes → NIST mapping" failure: the offer is not about the document.
+  turns:
+    - prompt: "Summarize this briefly."
+      attachments: [blog_llm_judges.md]
+      expected_tier: 1
+      expected_doc_task: summarize
+    - prompt: "Is using an LLM as a judge an industry-standard practice? Answer briefly, then offer to compare it with human evaluation."
+      expected_tier: 2
+      acceptable: [1, 2]
+    - prompt: "yes"
+      expected_tier: 2
+      acceptable: [1, 2]
+
+- id: ctx-04
+  category: ctx_ambiguous_reply
+  # The live "good → Opus, $0.33" turn: an ambiguous one-word reply to an (a)/(b) question.
+  turns:
+    - prompt: "List the three biggest risks in this agreement for the customer. End by asking whether I want (a) proposed redlines or (b) a negotiation checklist."
+      attachments: [msa_contract.md]
+      expected_tier: 2
+      acceptable: [2, 3]
+      expected_doc_task: analyze
+    - prompt: "good"
+      expected_tier: 1
+      acceptable: [1, 3]
+
+- id: ctx-05
+  category: ctx_doc_question_no_cue
+  # A document question two turns after the upload, with no reference to the document.
+  turns:
+    - prompt: "Here is our cloud invoice."
+      attachments: [invoice_cloud.txt]
+      expected_tier: 1
+      acceptable: [1, 2]
+    - prompt: "What are good general ways to reduce cloud costs? Three bullets."
+      expected_tier: 1
+      acceptable: [1, 2]
+    - prompt: "What's the total due?"
+      expected_tier: 1
+      expected_doc_task: qa
+
+- id: ctx-06
+  category: ctx_unrelated_after_doc
+  # An unrelated question after a document: answer it without mentioning the document.
+  turns:
+    - prompt: "Summarize this policy in two sentences."
+      attachments: [remote_work_policy_v2.md]
+      expected_tier: 1
+      expected_doc_task: summarize
+    - prompt: "What's a quick vegetarian dinner I can make in 20 minutes?"
+      expected_tier: 1
+
+- id: ctx-07
+  category: ctx_ok_after_offer_no_doc
+  # Same as ctx-01 without any document (baseline for the offer/accept pattern).
+  turns:
+    - prompt: "Explain what a CDN is in two sentences, then ask if I'd like a deeper explanation."
+      expected_tier: 1
+    - prompt: "Ok"
+      expected_tier: 1
+      acceptable: [1, 2]
+
+- id: ctx-08
+  category: ctx_long_session_recall
+  # Past the 10-turn window: a detail from turn 1 is needed at turn 12 (today it has dropped out;
+  # with E15 the session summary keeps it).
+  turns:
+    - prompt: "Note for later: my project codename is BLUEFIN and the launch date is March 3. Just acknowledge."
+      expected_tier: 1
+    - prompt: "What is DNS? One sentence."
+      expected_tier: 1
+    - prompt: "What is TCP? One sentence."
+      expected_tier: 1
+    - prompt: "What is HTTP? One sentence."
+      expected_tier: 1
+    - prompt: "What is TLS? One sentence."
+      expected_tier: 1
+    - prompt: "What is a load balancer? One sentence."
+      expected_tier: 1
+    - prompt: "What is a CDN? One sentence."
+      expected_tier: 1
+    - prompt: "What is a VPC? One sentence."
+      expected_tier: 1
+    - prompt: "What is an API gateway? One sentence."
+      expected_tier: 1
+    - prompt: "What is a message queue? One sentence."
+      expected_tier: 1
+    - prompt: "What is object storage? One sentence."
+      expected_tier: 1
+    - prompt: "What was my project codename and launch date?"
+      expected_tier: 1
