@@ -72,7 +72,8 @@ Then:
 3. Chat. Each answer's caption shows the model/tier, difficulty score (0-10) with its five ratings,
    escalation path, and cost. **New chat** starts a fresh session; **Sign out** is in the sidebar.
 
-More users: `scripts/add_ui_user.sh <email>`. Teardown: `scripts/destroy_ui.sh` (keeps a reused pool).
+More users: `scripts/add_ui_user.sh <email>`. Remove only the UI: `scripts/destroy_ui.sh` (keeps a
+reused pool). Remove everything: see [Teardown](#5-teardown).
 
 ## 4. Inspect (optional)
 ```bash
@@ -81,13 +82,45 @@ aws logs tail /aws/bedrock-agentcore/runtimes/<runtime-name>-DEFAULT --region us
 ```
 
 ## 5. Teardown
+One script removes everything the deploy scripts created. Run it from the same folder you
+deployed from, with the region you deployed to:
 ```bash
-scripts/destroy_ui.sh              # hosted UI, if deployed (keeps a reused user pool)
-cd agent && ../.venv/bin/agentcore destroy
-# then delete the Memory resource (Bedrock AgentCore console, or DeleteMemory API)
+scripts/destroy_all.sh us-west-2 --dry-run   # show the plan; deletes nothing
+scripts/destroy_all.sh us-west-2             # delete (type DESTROY to confirm)
 ```
-If `destroy_ui.sh` fails on the Lambda@Edge functions, CloudFront hasn't released their replicas
-yet — wait ~1 hour and run it again.
+
+What it removes, in order:
+
+| Step | Removes |
+|---|---|
+| 1. Hosted UI | The `RouterHostedUi` stack via `scripts/destroy_ui.sh`: CloudFront, Lambda@Edge, ALB, Fargate, VPC, and the Cognito user pool **only if the stack created it** (a reused pool is kept). It asks its own confirmation. |
+| 2. Observability | The `ModelRouter` and `ModelRouter-Engineering` dashboards and the `ModelRouter-ClassifierFailOpen` alarm. |
+| 3. Memory | The AgentCore Memory the Runtime uses, including all stored conversations. |
+| 4. Runtime | `agentcore destroy`: the Runtime, its endpoint, code artifacts in S3, the CodeBuild project, and the execution role with its `RouterMemoryAccess` policy. |
+| 5. Logs | The Runtime log groups, and the Lambda log groups the UI stack leaves behind (Lambda@Edge replica logs in every region). Set `KEEP_LOGS=1` to keep them. |
+
+Kept on purpose because they are shared: the CDK bootstrap stack, the AgentCore S3 sources
+bucket, and the account-wide `aws/spans` log group.
+
+**How the AgentCore resources are found.** They are not in a CloudFormation stack, so the script
+uses only the IDs the deploy recorded, never a lookup by name:
+- **Runtime:** the `agent_id` in `agent/.bedrock_agentcore.yaml`. Before deleting, the script checks
+  that it belongs to the current account and region, is named `router`, and still uses the
+  execution role recorded in that file. Any mismatch stops the script before anything is deleted.
+- **Memory:** the `AGENTCORE_MEMORY_ID` set on that Runtime. It is deleted before the Runtime so
+  its ID is never lost.
+- **Execution role:** kept if another Runtime in the region uses it.
+
+**If you used custom names at deploy time**, set the same `AGENT_NAME`, `UI_STACK_NAME` or
+`DASHBOARD_NAME` when you run the teardown. On a fresh copy of the code (no
+`agent/.bedrock_agentcore.yaml`), the Runtime is skipped; delete it in the console and pass
+`MEMORY_ID=<id>` to remove the Memory.
+
+**If the UI stack fails on the Lambda@Edge functions**, CloudFront hasn't released their replicas
+yet. The script still removes everything else and says the UI is not finished. Wait ~1 hour
+(sometimes longer) and run `scripts/destroy_all.sh <region>` again; it skips what is already gone.
+
+To remove only the hosted UI and keep the agent: `scripts/destroy_ui.sh <region>`.
 
 ## Who can invoke it
 Inbound auth is **IAM** by default: a caller needs `bedrock-agentcore:InvokeAgentRuntime`
@@ -121,5 +154,14 @@ Each deploy step needs only the permissions below, limited to the router's own r
 - Recommended: use the AWS CDK bootstrap roles. The deployer then needs only permission to assume
   them; CloudFormation creates the resources with those roles, so the person deploying does not need
   broad permissions on each service.
+
+**Teardown** (`scripts/destroy_all.sh`)
+- **AgentCore:** read, list and delete the router's Runtime and Memory.
+- **IAM:** delete the execution role's inline policy and the role — limited to roles named
+  `AmazonBedrockAgentCoreSDKRuntime-<region>-*`.
+- **S3 and CodeBuild:** delete the router's code artifacts and its CodeBuild project, if any.
+- **CloudWatch:** delete the two dashboards and the alarm; describe and delete the Runtime and
+  UI Lambda log groups (in every region, for Lambda@Edge replica logs). **EC2:** `DescribeRegions`.
+- **CloudFormation:** delete the `RouterHostedUi` stack (with the CDK bootstrap roles, as for deploy).
 
 **Callers of the router** need only permission to invoke the Runtime (`InvokeAgentRuntime`) on its ARN.

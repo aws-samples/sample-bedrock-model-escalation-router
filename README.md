@@ -143,13 +143,17 @@ issues.
   Fargate tasks (roughly $60–90/month at minimum, region dependent), plus CloudFront and
   Lambda@Edge per request.
 
-To remove everything:
+To remove everything (run from the folder you deployed from, with the same region):
 ```bash
-scripts/destroy_ui.sh                       # hosted UI (keeps a reused Cognito user pool)
-cd agent && ../.venv/bin/agentcore destroy  # the AgentCore Runtime
-# then delete the AgentCore Memory resource, the ModelRouter dashboards and alarm,
-# and any log groups you no longer need
+scripts/destroy_all.sh <region> --dry-run   # show what would be deleted; deletes nothing
+scripts/destroy_all.sh <region>             # delete (type DESTROY to confirm)
 ```
+It removes the hosted UI stack, the dashboards and alarm, the AgentCore Memory (all stored
+conversations), the Runtime and its execution role, and the related log groups (`KEEP_LOGS=1`
+keeps the logs). A reused Cognito user pool is kept. AgentCore resources are found only by the
+IDs the deploy recorded, never by name. If the UI stack fails on Lambda@Edge replicas, wait ~1 hour
+and run it again. To remove only the hosted UI: `scripts/destroy_ui.sh <region>`.
+Details: [DEPLOY.md → Teardown](DEPLOY.md#5-teardown).
 
 ## Reference
 
