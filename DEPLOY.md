@@ -17,10 +17,7 @@ into their own AWS account.
 
 ## 1. Get the code
 ```bash
-git clone git@ssh.gitlab.aws.dev:rskadiri/Ctrl-AI-Del.git
-cd Ctrl-AI-Del
-git checkout router-agentcore
-cd router-service
+git clone https://github.com/aws-samples/sample-bedrock-model-escalation-router.git
 ```
 
 ## 2. Deploy
