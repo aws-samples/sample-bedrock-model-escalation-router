@@ -26,6 +26,8 @@ Deploy:       agentcore configure --entrypoint agent.py --name router ; agentcor
 """
 
 import asyncio
+import contextvars
+import json
 import queue
 import random
 import re
@@ -63,6 +65,8 @@ from prompts import capability_classifier as cap_cls
 from prompts import judge as judge_prompts
 import attachments as att
 import memory
+import model_api
+import request_labels
 import telemetry
 
 ANSWER_SYSTEM_PROMPT = "You are a helpful assistant. Answer the user's question clearly and completely."
@@ -89,18 +93,20 @@ def _retry(fn, attempts: int = 4, base: float = 0.5):
             raise
 
 
-def _helper_call(system_prompt: str, user_text: str) -> tuple:
+def _helper_call(system_prompt: str, user_text: str, request_metadata: dict = None) -> tuple:
     """One helper-model call (classifier, judge, doc card) → (text, input_tokens, output_tokens).
 
     A direct Bedrock Converse call, like the answer call. Deliberately not an agent
     framework: the helpers are internal steps, and in the trace only the user-facing turn
     should look like the agent's response (AgentCore Evaluations grades that).
+    E17: `request_metadata` labels the call in Bedrock invocation logs (never part of the prompt).
     """
     resp = _brt.converse(
         modelId=HELPER_MODEL_ID,
         system=[{"text": system_prompt}],
         messages=[{"role": "user", "content": [{"text": user_text}]}],
         inferenceConfig={"temperature": 0.0},
+        **({"requestMetadata": request_metadata} if request_metadata else {}),
     )
     text = "".join(b.get("text", "") for b in resp["output"]["message"]["content"])
     u = resp.get("usage", {})
@@ -141,20 +147,21 @@ def estimate_cost(in_tok: int, out_tok: int, cfg: dict, cache_read: int = 0, cac
 
 
 # --- Steps --------------------------------------------------------------------
-def classify(prompt: str, doc_mode: bool = False) -> dict:
+def classify(prompt: str, doc_mode: bool = False, labels=None) -> dict:
+    md = request_labels.metadata(labels, "classify")
     if doc_mode:  # documents in play (E9): add the document rules and the doc_task field
         system = cap_cls.SYSTEM_PROMPT + "\n\n" + cap_cls.DOC_RULES + "\n\n" + cap_cls.DOC_SCHEMA_INSTRUCTION
     else:
         system = cap_cls.SYSTEM_PROMPT + "\n\n" + cap_cls.SCHEMA_INSTRUCTION
     try:
-        text, i, o = _retry(lambda: _helper_call(system, prompt))
+        text, i, o = _retry(lambda: _helper_call(system, prompt, md))
     except Exception as e:
         print(f"[classify] fail-open to top tier: {e}")
         return {"verdict": None, "in": 0, "out": 0}
     verdict = cap_cls.parse_verdict(text)
     if verdict is None:  # one retry on an unparseable reply before failing open
         try:
-            text, i2, o2 = _retry(lambda: _helper_call(system, prompt))
+            text, i2, o2 = _retry(lambda: _helper_call(system, prompt, md))
             i += i2; o += o2
             verdict = cap_cls.parse_verdict(text)
         except Exception as e:
@@ -163,7 +170,8 @@ def classify(prompt: str, doc_mode: bool = False) -> dict:
 
 
 def _answer_agent(model_id: str, history: list, prompt: str, doc_context: str = None,
-                  preamble: list = None, stable: bool = True):
+                  preamble: list = None, stable: bool = True, system: str = ANSWER_SYSTEM_PROMPT,
+                  windowed: bool = True, request_metadata: dict = None, temperature: float = None):
     """The user-facing answer as a Strands agent invocation → (agent, current-turn content).
 
     The answer is produced by an agent framework so its trace is gradable by AgentCore
@@ -177,6 +185,13 @@ def _answer_agent(model_id: str, history: list, prompt: str, doc_context: str = 
     by models that only match cache points present in the request. None when the window's
     start will change next turn (`stable` False, or the window is full and folds after this
     turn) — nothing written now could be read.
+
+    E16 (model API): `system` is the router's answer instruction plus the application's own
+    instructions; `windowed` False means the history is the client's own conversation, which
+    only grows (no Memory window that folds), so a long history keeps its cache points.
+
+    E17: `request_metadata` labels the call in Bedrock invocation logs; Strands merges
+    `additional_args` into the top level of the ConverseStream request. Never part of the prompt.
     """
     msgs = memory.to_messages(history, prompt, doc_context, preamble)
     prior = msgs[:-1]
@@ -184,21 +199,24 @@ def _answer_agent(model_id: str, history: list, prompt: str, doc_context: str = 
         i = 0 if prior else None   # with no prior turns the preamble opens the current message
         target = prior[0] if prior else msgs[-1]
         n = len(preamble)
-        cp = _cache_point(model_id, [{"content": target["content"][:n]}])
+        cp = _cache_point(model_id, [{"content": target["content"][:n]}], system)
         if cp:
             updated = {**target, "content": target["content"][:n] + [cp] + target["content"][n:]}
             if i is None:
                 msgs[-1] = updated
             else:
                 prior[0] = updated
-    window_full = len(history) >= 2 * memory.HISTORY_MAX_TURNS
+    window_full = windowed and len(history) >= 2 * memory.HISTORY_MAX_TURNS
     for end in (len(prior), len(prior) - 2):   # this turn's point, then the previous turn's
-        cp = _cache_point(model_id, prior[:end]) if end > 0 and stable and not window_full else None
+        cp = _cache_point(model_id, prior[:end], system) if end > 0 and stable and not window_full else None
         if cp:
             m = prior[end - 1]
             prior[end - 1] = {**m, "content": m["content"] + [cp]}
-    agent = Agent(model=BedrockModel(model_id=model_id, region_name=AWS_REGION),
-                  system_prompt=ANSWER_SYSTEM_PROMPT, messages=prior, callback_handler=None)
+    extra = {"additional_args": {"requestMetadata": request_metadata}} if request_metadata else {}
+    if temperature is not None:   # E16: the client's temperature for the answering model
+        extra["temperature"] = temperature
+    agent = Agent(model=BedrockModel(model_id=model_id, region_name=AWS_REGION, **extra),
+                  system_prompt=system, messages=prior, callback_handler=None)
     return agent, msgs[-1]["content"]
 
 
@@ -207,7 +225,7 @@ def _answer_agent(model_id: str, history: list, prompt: str, doc_context: str = 
 _CACHE_CHARS_PER_TOKEN = 3
 
 
-def _cache_point(model_id: str, prior: list):
+def _cache_point(model_id: str, prior: list, system: str = ANSWER_SYSTEM_PROMPT):
     """E14: cache point to put after `prior` (a prefix of the conversation), or None.
 
     The prior conversation is rendered the same way every turn and only grows, so a cache
@@ -221,7 +239,7 @@ def _cache_point(model_id: str, prior: list):
         return None
     limit = spec.get("max_prefix_tokens")
     if limit:
-        chars = len(ANSWER_SYSTEM_PROMPT) + sum(len(b.get("text", "")) for m in prior for b in m["content"])
+        chars = len(system) + sum(len(b.get("text", "")) for m in prior for b in m["content"])
         if chars / _CACHE_CHARS_PER_TOKEN > limit * 0.9:
             return None
     point = {"type": "default"}
@@ -258,10 +276,11 @@ def _truncated(agent) -> tuple:
 
 
 def answer_buffered(prompt: str, model_id: str, history: list, doc_context: str = None,
-                    preamble: list = None, stable: bool = True) -> dict:
-    """Buffered answer with prior conversation injected, so context survives a model switch."""
+                    preamble: list = None, stable: bool = True, **opts) -> dict:
+    """Buffered answer with prior conversation injected, so context survives a model switch.
+    `opts`: E16 model-API options for _answer_agent (`system`, `windowed`)."""
     def call():
-        agent, content = _answer_agent(model_id, history, prompt, doc_context, preamble, stable)
+        agent, content = _answer_agent(model_id, history, prompt, doc_context, preamble, stable, **opts)
         try:
             result = agent(content)
         except MaxTokensReachedException:  # output limit: keep the partial answer, as before
@@ -274,21 +293,29 @@ def answer_buffered(prompt: str, model_id: str, history: list, doc_context: str 
     return out
 
 
-def judge(prompt: str, candidate: str, documents: str = None, doc_task: str = None) -> dict:
+def judge(prompt: str, candidate: str, documents: str = None, doc_task: str = None,
+          instructions: str = None, labels=None, model: str = None, attempt: int = None,
+          tool_calls: str = None) -> dict:
+    md = request_labels.metadata(labels, "judge", model, attempt)   # E17: model = the answer judged
     system = judge_prompts.SYSTEM_PROMPT
     if documents:  # E9: grade against the same documents the answer model saw
         system += "\n\n" + judge_prompts.doc_system_addendum(doc_task)
+    if instructions:  # E16: grade under the application's instructions the answer model saw
+        system += "\n\n" + judge_prompts.INSTRUCTIONS_RULES
+    if tool_calls:  # E18: the final answer of a tool loop, with the calls that led to it
+        system += "\n\n" + judge_prompts.TOOL_RULES
     system += "\n\n" + judge_prompts.SCHEMA_INSTRUCTION
-    user = judge_prompts.build_user_message(prompt, candidate, documents)
+    user = judge_prompts.build_user_message(prompt, candidate, documents, instructions,
+                                            **({"tool_calls": tool_calls} if tool_calls else {}))
     try:
-        text, i, o = _retry(lambda: _helper_call(system, user))
+        text, i, o = _retry(lambda: _helper_call(system, user, md))
     except Exception as e:
         print(f"[judge] fail-open to accept: {e}")
         return {"verdict": None, "in": 0, "out": 0}
     verdict = judge_prompts.parse_verdict(text)
     if verdict is None:  # one retry on an unparseable reply before failing open
         try:
-            text, i2, o2 = _retry(lambda: _helper_call(system, user))
+            text, i2, o2 = _retry(lambda: _helper_call(system, user, md))
             i += i2; o += o2
             verdict = judge_prompts.parse_verdict(text)
         except Exception as e:
@@ -300,14 +327,14 @@ _DONE = object()
 
 
 def converse_stream(prompt: str, model_id: str, history: list, doc_context: str = None,
-                    preamble: list = None, stable: bool = True):
+                    preamble: list = None, stable: bool = True, **opts):
     """Yield (text_delta, usage|None) as the answer agent streams, with history injected.
 
     Strands streams asynchronously; the routing pipeline is a plain generator. A worker
     thread runs the agent's stream and hands text pieces over a queue, so users still see
-    the answer word by word, exactly as before.
+    the answer word by word, exactly as before. `opts`: E16 model-API options (see answer_buffered).
     """
-    agent, content = _answer_agent(model_id, history, prompt, doc_context, preamble, stable)
+    agent, content = _answer_agent(model_id, history, prompt, doc_context, preamble, stable, **opts)
     q: queue.Queue = queue.Queue()
 
     async def pump():
@@ -386,6 +413,25 @@ def _contextualize(history: list, prompt: str, max_turns: int = 4, for_judge: bo
                    "to (an earlier answer, code, or document). Do not carry over the difficulty of earlier "
                    "requests in the conversation. A message that asks for no work — thanks, ok, no, an "
                    "acknowledgement — rates 0 on every dimension.")
+
+
+# --- Application instructions (E16: standard model API) ---------------------------
+# A model-API request may carry the application's standing instructions (`system` / `developer`
+# messages). They apply to every step of the same core path: the classifier rates the request as
+# it must be answered under them, the answer model follows them, the judge grades under them.
+# Without instructions (the hosted UI, and API requests without them) nothing here applies.
+def _with_instructions(text: str, instructions: str = None) -> str:
+    """The classifier's input with the application's instructions as context (unchanged without)."""
+    if not instructions:
+        return text
+    return ("[Application instructions — standing instructions the answering model must follow. "
+            "Rate the request below as it must be answered under them; they are not the request.]\n"
+            f"<<<\n{instructions}\n>>>\n\n[Request]\n{text}")
+
+
+def _answer_system(instructions: str = None) -> str:
+    """The answer model's system prompt: the router's own instruction, then the application's."""
+    return ANSWER_SYSTEM_PROMPT + (f"\n\n{instructions}" if instructions else "")
 
 
 # E6: messages that ask for no work at all ("ok thanks", "no", "got it"). Deliberately narrow: the
@@ -495,7 +541,7 @@ _compacting: set = set()
 _compacting_lock = threading.Lock()
 
 
-def _compact(actor_id: str, session_id: str, summary, folded: list) -> None:
+def _compact(actor_id: str, session_id: str, summary, folded: list, labels=None) -> None:
     """E15: fold `folded` (oldest turns of the window) into the session summary. Runs after the
     turn (background), never on the request path; any failure leaves the plain window."""
     key = (actor_id, session_id)
@@ -506,7 +552,8 @@ def _compact(actor_id: str, session_id: str, summary, folded: list) -> None:
     try:
         lines = "\n".join(f"{'User' if t['role'] == 'user' else 'Assistant'}: {t['text'][:4000]}" for t in folded)
         user = (f"Existing summary:\n{summary}\n\n" if summary else "") + f"Turns to fold in:\n{lines}"
-        text, i, o = _retry(lambda: _helper_call(SUMMARY_SYSTEM_PROMPT, user))
+        md = request_labels.metadata(labels, "summary")
+        text, i, o = _retry(lambda: _helper_call(SUMMARY_SYSTEM_PROMPT, user, md))
         text = text.strip()[:SUMMARY_MAX_CHARS]
         ok = bool(text) and memory.save_summary(actor_id, session_id, text, folded[-1]["ts"])
         helper_cfg = MODEL_CATALOG.get(HELPER_MODEL_ID, MODEL_TIERS[1])
@@ -521,7 +568,7 @@ def _compact(actor_id: str, session_id: str, summary, folded: list) -> None:
             _compacting.discard(key)
 
 
-def _maybe_compact(actor_id: str, session_id: str, history: list, summary) -> None:
+def _maybe_compact(actor_id: str, session_id: str, history: list, summary, labels=None) -> None:
     """After a turn: if the window (history + this exchange) has reached HISTORY_MAX_TURNS, fold
     its oldest turns so COMPACTION_FOLD_TURNS fewer remain. Background thread — no added latency."""
     window = len(history) + 2
@@ -530,7 +577,7 @@ def _maybe_compact(actor_id: str, session_id: str, history: list, summary) -> No
     n_fold = window - 2 * (HISTORY_MAX_TURNS - COMPACTION_FOLD_TURNS)
     folded = [t for t in history[:n_fold] if "ts" in t]
     if folded:
-        threading.Thread(target=_compact, args=(actor_id, session_id, summary, folded), daemon=True).start()
+        threading.Thread(target=_compact, args=(actor_id, session_id, summary, folded, labels), daemon=True).start()
 
 
 def _names_mentioned(prompt: str, stored: list) -> bool:
@@ -614,10 +661,11 @@ def _doc_context(docs: list, full_stored: list, card_stored: list):
     return "\n\n".join(parts)
 
 
-def make_card(doc) -> dict:
+def make_card(doc, labels=None) -> dict:
     """Short card describing a document (helper model). Fail-open: name + opening excerpt."""
+    md = request_labels.metadata(labels, "doc-card")
     try:
-        card, i, o = _retry(lambda: _helper_call(CARD_SYSTEM_PROMPT, f"Document name: {doc.name}\n\n{doc.text}"))
+        card, i, o = _retry(lambda: _helper_call(CARD_SYSTEM_PROMPT, f"Document name: {doc.name}\n\n{doc.text}", md))
         card = card.strip()
         if card:
             return {"card": card, "in": i, "out": o}
@@ -635,7 +683,8 @@ def _attach_marker(doc) -> str:
 
 # --- Routing (classify → answer → judge → escalate), yielding event dicts -----
 def route_events(prompt: str, history: list = None, docs: list = None, stored: list = None,
-                 record: dict = None, summary: str = None, stable: bool = True):
+                 record: dict = None, summary: str = None, stable: bool = True,
+                 instructions: str = None, windowed: bool = True, labels=None, temperature: float = None):
     """Run the routing pipeline and yield streamed event dicts.
 
     `history` (prior conversation turns from Memory) is injected into whichever
@@ -651,6 +700,14 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
 
     E15: `summary` (session summary from compaction) and `stable` (the window's start is the same
     as last turn's) shape the answer model's context and cache points only — not routing.
+
+    E16 (standard model API): `instructions` are the application's `system` / `developer`
+    messages, given to the classifier, the answer model, and the judge (see _with_instructions);
+    `windowed` False means `history` is the client's own conversation (no Memory window). With
+    the defaults, every call below is made exactly as before.
+
+    E17: `labels` (request_labels.Labels) put `requestMetadata` on every Bedrock call of this
+    request (classifier, each answer attempt, judge) — a label beside the request, never an input.
     """
     record = record if record is not None else {}
     history = history or []
@@ -668,13 +725,24 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
     ceiling = min(MAX_ESCALATION_TIER, len(tiers))
     helper_cfg = MODEL_CATALOG.get(HELPER_MODEL_ID, tiers[1])
     request_id = str(uuid.uuid4())
+    lab = {}
+    if labels is not None:   # E17: passed only when set
+        labels.set_request(request_id)
+        lab = {"labels": labels}
     total_cost = 0.0
     total_in = total_out = 0
     cache_read = cache_write = 0   # E14: answer-call prompt-cache tokens (part of total_in)
     escalation_path, judge_scores = [], []
+    # E16 options, passed only when set, so the hosted-UI path's calls are unchanged.
+    answer_opts = {"system": _answer_system(instructions)} if instructions else {}
+    if not windowed:
+        answer_opts["windowed"] = False
+    if temperature is not None:
+        answer_opts["temperature"] = temperature
+    judge_opts = {"instructions": instructions} if instructions else {}
 
     # 1) classify the RAW prompt (this also detects needs_history)
-    c = classify(cls_prompt, cls_doc_mode)
+    c = classify(_with_instructions(cls_prompt, instructions), cls_doc_mode, **lab)
     total_in += c["in"]; total_out += c["out"]
     total_cost += estimate_cost(c["in"], c["out"], helper_cfg)
     v = c["verdict"]
@@ -693,7 +761,7 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
         # The judge also needs the conversation on a follow-up, or it can't tell that
         # e.g. "blue" correctly answers "what did I just say my favorite color was?".
         judge_prompt = _contextualize(history, prompt, for_judge=True)
-        c2 = classify(_contextualize(history, cls_prompt), cls_doc_mode)
+        c2 = classify(_with_instructions(_contextualize(history, cls_prompt), instructions), cls_doc_mode, **lab)
         total_in += c2["in"]; total_out += c2["out"]
         total_cost += estimate_cost(c2["in"], c2["out"], helper_cfg)
         if c2["verdict"] is not None:
@@ -778,6 +846,9 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
     while current <= ceiling:
         cfg = tiers[current]
         escalation_path.append(cfg["label"])
+        attempt = len(escalation_path)
+        md = request_labels.metadata(labels, "answer", cfg["label"], attempt)
+        call_opts = {**answer_opts, "request_metadata": md} if md else answer_opts   # E17
 
         # Trivial prompt (every dimension ~0) on its starting tier: accept without a judge.
         # Judges are unreliable on statements/greetings with nothing to grade, and
@@ -797,7 +868,7 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
             gen_error = False
             try:
                 for delta, usage in converse_stream(answer_prompt, cfg["model_id"], history,
-                                                    preamble=preamble, stable=stable):
+                                                    preamble=preamble, stable=stable, **call_opts):
                     if delta:
                         yield {"type": "token", "text": delta}
                     if usage:
@@ -821,13 +892,19 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
         # connection active during long generations).
         verb = "Answering" if len(escalation_path) == 1 else "Escalated — answering"
         yield {"type": "status", "text": f"{verb} on {cfg['label']}…"}
-        a = answer_buffered(answer_prompt, cfg["model_id"], history, preamble=preamble, stable=stable)
+        try:
+            a = answer_buffered(answer_prompt, cfg["model_id"], history, preamble=preamble, stable=stable,
+                                **call_opts)
+        except Exception as e:
+            e.router_model = cfg["label"]   # E16: which model failed, for the model API's error; same exception
+            raise
         a_cr, a_cw = a.get("cache_read", 0), a.get("cache_write", 0)
         total_in += a["in"]; total_out += a["out"]
         cache_read += a_cr; cache_write += a_cw
         total_cost += estimate_cost(a["in"], a["out"], cfg, a_cr, a_cw)
         yield {"type": "status", "text": f"Checking {cfg['label']}'s answer…"}
-        j = judge(judge_prompt, a["text"], judge_docs, doc_task)
+        j = judge(judge_prompt, a["text"], judge_docs, doc_task, **judge_opts,
+                  **({"labels": labels, "model": cfg["label"], "attempt": attempt} if labels is not None else {}))
         total_in += j["in"]; total_out += j["out"]
         total_cost += estimate_cost(j["in"], j["out"], helper_cfg)
         jv = j["verdict"]
@@ -854,7 +931,8 @@ def route_events(prompt: str, history: list = None, docs: list = None, stored: l
         current += 1
 
 
-def run_turn(prompt: str, session_id: str = None, actor_id: str = None, attachments=None):
+def run_turn(prompt: str, session_id: str = None, actor_id: str = None, attachments=None,
+             user_email: str = None):
     """One conversation turn (sync generator of event dicts).
 
     Loads prior turns from Memory → injects them into whichever tier answers →
@@ -864,8 +942,12 @@ def run_turn(prompt: str, session_id: str = None, actor_id: str = None, attachme
     E9: `attachments` (payload list) are validated and extracted before any model call;
     a violation is a single `error` event and nothing is written to Memory. New
     documents get a card (generated in parallel with routing) and are stored in Memory.
+
+    E17: `user_email` (the hosted UI's verified sign-in email) labels this turn's Bedrock calls
+    only; identity, Memory scope, and routing stay keyed on `actor_id`.
     """
     actor_id = actor_id or DEFAULT_ACTOR_ID
+    labels = request_labels.Labels(user_sub=actor_id, user_email=user_email, session_id=session_id)
     mem_errors_before = memory.error_count
     # E11: per-turn telemetry record (ids are log properties, never metric dimensions).
     record = {"session_id": session_id, "actor_id": actor_id}
@@ -896,10 +978,11 @@ def run_turn(prompt: str, session_id: str = None, actor_id: str = None, attachme
     new_docs = [d for d in docs if d.doc_id not in stored_ids]
     persist = memory.enabled() and bool(session_id)
     pool = ThreadPoolExecutor(max_workers=min(4, len(new_docs))) if new_docs and persist else None
-    cards = [(d, pool.submit(make_card, d)) for d in new_docs] if pool else []
+    cards = [(d, pool.submit(make_card, d, labels)) for d in new_docs] if pool else []
 
     answer_parts = []
-    for event in route_events(prompt, history, docs, stored, record, ctx["summary"], ctx["stable"]):
+    for event in route_events(prompt, history, docs, stored, record, ctx["summary"], ctx["stable"],
+                              labels=labels):
         if event.get("type") == "token":
             answer_parts.append(event.get("text", ""))
         elif event.get("type") == "done" and cards:
@@ -925,7 +1008,7 @@ def run_turn(prompt: str, session_id: str = None, actor_id: str = None, attachme
     for d, f in cards:
         memory.save_document(actor_id, session_id, d, f.result()["card"])
     memory.append_turn(actor_id, session_id, "assistant", "".join(answer_parts))
-    _maybe_compact(actor_id, session_id, history, ctx["summary"])   # E15: background, after the turn
+    _maybe_compact(actor_id, session_id, history, ctx["summary"], labels)   # E15: background, after the turn
 
     if docs:
         record.update({"attachment_turn": 1, "attachments": len(docs),
@@ -934,23 +1017,354 @@ def run_turn(prompt: str, session_id: str = None, actor_id: str = None, attachme
     telemetry.emit(record)
 
 
-@app.entrypoint
-async def invoke(payload):
-    """AgentCore Runtime entrypoint. Streams routing event dicts back to the caller.
+def run_model_api_turn(req: dict, actor_id: str, session_id: str, record: dict, user_email: str = None):
+    """E16: one standard model-API request (sync generator of routing event dicts).
 
-    Payload: {"prompt", "session_id"?, "actor_id"|"username"?, "attachments"?}. With a
-    session_id, prior turns are loaded from AgentCore Memory and injected into the
-    answer, and this exchange is appended back — so context follows the conversation
-    across whichever models the router lands on. `attachments` (E9): [{"name", "data_b64"}].
+    The client owns the conversation, as with any model API: the history comes from the request,
+    nothing is read from or written to Memory, and there is no compaction. Routing is the same
+    route_events call as the UI path, plus the application's instructions. Telemetry: the same
+    per-turn record, with `client` = "model-api" and the gateway-verified identity as actor_id.
+    """
+    record.update({"session_id": session_id, "actor_id": actor_id, "client": "model-api"})
+    labels = request_labels.Labels(user_sub=actor_id, user_email=user_email, session_id=session_id,
+                                   client="model-api")
+    yield from route_events(req["prompt"], req["history"], record=record,
+                            instructions=req["instructions"], windowed=False, labels=labels,
+                            **({"temperature": req["temperature"]} if "temperature" in req else {}))
+    telemetry.emit(record)
+
+
+# --- E18: tool requests (coding agents), routed per task -----------------------------
+# A request with tools routes per task, not per request (DESIGN §13 E18): the user's written request
+# is rated once and picks the task's tier; tool-loop requests continue on that model (the tier is
+# marked on the tool-call ids the router returns, so the endpoint stays stateless); only a final
+# text answer is judged, and a weak one is re-asked on the next tool-capable tier (the task moves up).
+# Requests without tools never reach this code.
+_THINKING = re.compile(r"^\s*<thinking>.*?</thinking>\s*", re.DOTALL)
+
+
+def _strip_thinking(text: str) -> str:
+    """Nova models start some replies with a <thinking> block; the client must not see it."""
+    return _THINKING.sub("", text or "", count=1)
+
+
+class _ThinkingFilter:
+    """Streaming form of _strip_thinking: holds back the start of the text until it is known
+    whether it opens a <thinking> block, drops that block, passes everything else through."""
+
+    def __init__(self):
+        self.buf, self.state = "", "start"   # start → (skip →) pass
+
+    def feed(self, piece: str) -> str:
+        if self.state == "pass":
+            return piece
+        self.buf += piece
+        head = self.buf.lstrip()
+        if self.state == "start":
+            if head.startswith("<thinking>"):
+                self.state = "skip"
+            elif "<thinking>".startswith(head):
+                return ""                       # could still become a <thinking> opening
+            else:
+                self.state, out, self.buf = "pass", self.buf, ""
+                return out
+        end = self.buf.find("</thinking>")
+        if end < 0:
+            return ""
+        rest = self.buf[end + len("</thinking>"):].lstrip()
+        self.state, self.buf = "pass", ""
+        return rest
+
+    def flush(self) -> str:
+        out = "" if self.state == "skip" else self.buf
+        self.buf = ""
+        return out
+
+
+def tool_tiers(ceiling: int = None) -> list:
+    """Tiers (up to the escalation ceiling) whose model can use tools (catalog flag, live-checked)."""
+    ceiling = ceiling or min(MAX_ESCALATION_TIER, len(MODEL_TIERS))
+    return [t for t in range(1, ceiling + 1) if MODEL_CATALOG.get(MODEL_TIERS[t]["model_id"], {}).get("tool_use")]
+
+
+def _tool_kwargs(req: dict, model_id: str, system: str, md: dict = None) -> dict:
+    """The Converse / ConverseStream request for a tool request on one model."""
+    conversation = [dict(m, content=list(m["content"])) for m in req["conversation"]]
+    system_blocks = [{"text": system}]
+    tools_size = [{"content": [{"text": json.dumps(req["tools"])}]}]
+    cp = _cache_point(model_id, tools_size, system)          # E14: tools + system are a stable prefix
+    if cp:
+        system_blocks.append(cp)
+    # ... and so is the conversation before this request. Nova rejects a cache point next to tool
+    # blocks (live, 2026-12-14: "extraneous key [cachePoint]"); Claude accepts it. So on other models
+    # it is placed only after a text block.
+    target = conversation[-2] if len(conversation) >= 2 else None
+    if target and ("anthropic" in model_id or "text" in target["content"][-1]):
+        prior = [{"content": [{"text": json.dumps(b)} for b in m["content"]]} for m in conversation[:-1]]
+        cp2 = _cache_point(model_id, tools_size + prior, system)
+        if cp2:
+            target["content"].append(cp2)
+    kw = {"modelId": model_id, "messages": conversation, "system": system_blocks}
+    if req["tool_choice"] != "none":
+        kw["toolConfig"] = {"tools": req["tools"],
+                            **({"toolChoice": req["tool_choice"]} if req["tool_choice"] else {})}
+    if md:
+        kw["requestMetadata"] = md
+    if "temperature" in req:
+        kw["inferenceConfig"] = {"temperature": req["temperature"]}
+    return kw
+
+
+def _client_call(tier: int, use: dict, arguments: str = None) -> dict:
+    """A Bedrock toolUse → the client's tool call, its id marked with the task's tier."""
+    return {"id": f"rt{tier}_{use['toolUseId']}", "name": use["name"],
+            "arguments": arguments if arguments is not None else json.dumps(use.get("input") or {})}
+
+
+def _task_tool_calls(conversation: list, limit: int = 30) -> str:
+    """The tool calls made since the user's latest written request, shortened, for the judge."""
+    start = 0
+    for k, m in enumerate(conversation):
+        if m["role"] == "user" and any(b.get("text", "").strip() for b in m["content"]):
+            start = k
+    calls = [b["toolUse"] for m in conversation[start:] if m["role"] == "assistant" for b in m["content"]
+             if "toolUse" in b]
+    lines = [f"- {c['name']}({json.dumps(c.get('input') or {})[:120]})" for c in calls[:limit]]
+    if len(calls) > limit:
+        lines.append(f"- … and {len(calls) - limit} more")
+    return "\n".join(lines) or None
+
+
+def route_tool_events(req: dict, record: dict = None, labels=None):
+    """E18: one tool request → router event dicts (meta, token, tool_calls, done{finish_reason})."""
+    record = record if record is not None else {}
+    start = time.time()
+    tiers = MODEL_TIERS
+    ceiling = min(MAX_ESCALATION_TIER, len(tiers))
+    usable = tool_tiers(ceiling)
+    helper_cfg = MODEL_CATALOG.get(HELPER_MODEL_ID, tiers[1])
+    request_id = str(uuid.uuid4())
+    lab = {}
+    if labels is not None:
+        labels.set_request(request_id)
+        lab = {"labels": labels}
+    cost = 0.0
+    tin = tout = cread = cwrite = 0
+    path, judge_scores, judge_failopen = [], [], 0
+    v, score, difficulty, ratings = None, None, None, None
+
+    # 1) The task's tier: carried by the tool-call ids on a continuation, else rate the user's request.
+    marker = req.get("tier_marker")
+    if not req["task_start"] and marker in usable:
+        current, task_step = marker, "continue"
+    else:
+        task_step = "start" if req["task_start"] else "continue-rerated"
+        c = classify(req["prompt"], False, **lab)       # the written request only: no tools, system, or tool output
+        tin += c["in"]; tout += c["out"]; cost += estimate_cost(c["in"], c["out"], helper_cfg)
+        v = c["verdict"]
+        if v is not None and req["history"] and (v.get("needs_history") or _looks_referential(req["prompt"])):
+            c2 = classify(_contextualize(req["history"], req["prompt"]), False, **lab)
+            tin += c2["in"]; tout += c2["out"]; cost += estimate_cost(c2["in"], c2["out"], helper_cfg)
+            v = c2["verdict"] or v
+        if v is None:
+            current, difficulty = min(FAILOPEN_TIER, ceiling), "classify_failed"
+        else:
+            current = min(cap_cls.tier_for(v, len(tiers)), ceiling)
+            difficulty, score, ratings = v["difficulty"], v["score"], v["ratings"]
+    current = next((t for t in usable if t >= current), usable[-1])   # D-E18-4: next tool-capable tier
+    start_tier = current
+    system = _answer_system(req["instructions"]) if req["instructions"] else ANSWER_SYSTEM_PROMPT
+    calls_made = _task_tool_calls(req["conversation"])
+
+    def meta(tier):
+        return {"type": "meta", "final_model": tiers[tier]["label"], "final_tier": tier, "difficulty": difficulty,
+                "score": score, "ratings": ratings, "escalation_path": list(path), "reclassified": False,
+                "request_id": request_id, "task_step": task_step}
+
+    def done(tier, finish, ans):
+        top = tiers[ceiling]
+        record.update({
+            "request_id": request_id, "turns": 1, "trace_id": _current_trace_id(), "start_tier": start_tier,
+            "final_tier": tier, "start_model": tiers[start_tier]["label"], "final_model": tiers[tier]["label"],
+            "cost_if_top_usd": round(estimate_cost(ans[0], ans[1], top, ans[2], ans[3]), 6),
+            "tier1_resolved": int(tier == 1), "escalations": len(path) - 1, "reclassified": False,
+            "score": score, "difficulty": difficulty, "cost_usd": round(cost, 6), "input_tokens": tin,
+            "output_tokens": tout, "latency_ms": int((time.time() - start) * 1000),
+            "judge_score": judge_scores[-1] if judge_scores else None, "judge_scores": list(judge_scores),
+            "classifier_failopen": int(task_step != "continue" and v is None), "judge_failopen": judge_failopen,
+            "budget_cap_hit": int(cost >= PER_REQUEST_BUDGET_CAP), "generation_error": 0,
+            "task_step": task_step, "finish_reason": finish})
+        if cread or cwrite:
+            record.update({"cache_read_tokens": cread, "cache_write_tokens": cwrite})
+        return {"type": "done", "cost": round(cost, 6), "tokens": int(tin + tout),
+                "latency_seconds": round(time.time() - start, 3), "judge_scores": list(judge_scores),
+                "budget_exceeded": cost >= PER_REQUEST_BUDGET_CAP, "cost_if_top_tier": record["cost_if_top_usd"],
+                "trace_id": record.get("trace_id"), "finish_reason": finish}
+
+    while True:
+        cfg = tiers[current]
+        path.append(cfg["label"])
+        attempt = len(path)
+        is_top = current == usable[-1]
+        step = "answer" if (task_step != "continue" or attempt > 1) else "tool-loop"
+        kw = _tool_kwargs(req, cfg["model_id"], system, request_labels.metadata(labels, step, cfg["label"], attempt))
+        trivial = task_step == "start" and score is not None and score <= TRIVIAL_MAX_SCORE and attempt == 1
+
+        if is_top and MODEL_CATALOG.get(cfg["model_id"], {}).get("tool_use_streaming"):
+            # Top tier: nothing to escalate to — stream live (text as it arrives, each tool call whole).
+            yield meta(current)
+            calls, blocks, finish, usage = [], {}, "stop", (0, 0)
+            filt = _ThinkingFilter()
+            resp = _retry(lambda: _brt.converse_stream(**kw))
+            for ev in resp["stream"]:
+                if "contentBlockStart" in ev:
+                    st = ev["contentBlockStart"].get("start", {})
+                    if "toolUse" in st:
+                        blocks[ev["contentBlockStart"]["contentBlockIndex"]] = {**st["toolUse"], "json": ""}
+                elif "contentBlockDelta" in ev:
+                    d, idx = ev["contentBlockDelta"]["delta"], ev["contentBlockDelta"]["contentBlockIndex"]
+                    if "text" in d:
+                        out = filt.feed(d["text"])
+                        if out:
+                            yield {"type": "token", "text": out}
+                    elif "toolUse" in d and idx in blocks:
+                        blocks[idx]["json"] += d["toolUse"].get("input", "")
+                elif "contentBlockStop" in ev:
+                    b = blocks.pop(ev["contentBlockStop"]["contentBlockIndex"], None)
+                    if b:
+                        calls.append(_client_call(current, b, b["json"] or "{}"))
+                elif "messageStop" in ev:
+                    finish = {"tool_use": "tool_calls", "max_tokens": "length"}.get(ev["messageStop"]["stopReason"], "stop")
+                elif "metadata" in ev:
+                    usage = _usage(ev["metadata"].get("usage", {}))
+            tail = filt.flush()
+            if tail:
+                yield {"type": "token", "text": tail}
+            a_in, a_out, a_cr, a_cw = (*usage, 0, 0)[:4]
+            tin += a_in; tout += a_out; cread += a_cr; cwrite += a_cw
+            cost += estimate_cost(a_in, a_out, cfg, a_cr, a_cw)
+            if calls:
+                yield {"type": "tool_calls", "calls": calls}
+            yield done(current, "tool_calls" if calls else finish, (a_in, a_out, a_cr, a_cw))
+            return
+
+        # Lower tier (or a top-tier model without streaming tool use): the reply is generated whole,
+        # so a tool call can be returned at once and a final answer judged before it is sent.
+        try:
+            r = _retry(lambda: _brt.converse(**kw))
+        except Exception as e:
+            e.router_model = cfg["label"]
+            raise
+        a_in, a_out, a_cr, a_cw = (*_usage(r.get("usage", {})), 0, 0)[:4]
+        tin += a_in; tout += a_out; cread += a_cr; cwrite += a_cw
+        cost += estimate_cost(a_in, a_out, cfg, a_cr, a_cw)
+        content = r["output"]["message"]["content"]
+        text = _strip_thinking("".join(b.get("text", "") for b in content))
+        uses = [b["toolUse"] for b in content if "toolUse" in b]
+        ans = (a_in, a_out, a_cr, a_cw)
+        if uses:
+            yield meta(current)
+            if text.strip():
+                yield {"type": "token", "text": text}
+            yield {"type": "tool_calls", "calls": [_client_call(current, u) for u in uses]}
+            yield done(current, "tool_calls", ans)
+            return
+        finish = "length" if r.get("stopReason") == "max_tokens" else "stop"
+        accept = is_top or trivial
+        if not accept:
+            j = judge(req["prompt"], text, tool_calls=calls_made,
+                      **({"labels": labels, "model": cfg["label"], "attempt": attempt} if labels is not None else {}))
+            tin += j["in"]; tout += j["out"]; cost += estimate_cost(j["in"], j["out"], helper_cfg)
+            jv = j["verdict"]
+            if jv is not None:
+                judge_scores.append(jv["score"])
+            else:
+                judge_failopen += 1
+            accept = jv is None or jv["score"] >= CONFIDENCE_THRESHOLD or cost >= PER_REQUEST_BUDGET_CAP
+        nxt = next((t for t in usable if t > current), None)
+        if accept or nxt is None:
+            yield meta(current)
+            for ch in _chunks(text):
+                yield {"type": "token", "text": ch}
+            yield done(current, finish, ans)
+            return
+        current = nxt   # D-E18-2: re-ask the final reply on the next tool-capable tier
+
+
+def run_model_api_tool_turn(req: dict, actor_id: str, session_id: str, record: dict, user_email: str = None):
+    """E18: one tool request (coding agent) — per-task routing; no Memory, as run_model_api_turn."""
+    record.update({"session_id": session_id, "actor_id": actor_id, "client": "model-api", "tools": 1})
+    labels = request_labels.Labels(user_sub=actor_id, user_email=user_email, session_id=session_id,
+                                   client="model-api")
+    yield from route_tool_events(req, record, labels)
+    telemetry.emit(record)
+
+
+async def _invoke_model_api(payload: dict, context):
+    """E16: validate, then answer with the standard response format (JSON, or SSE when streaming)."""
+    try:
+        req = model_api.parse_request(payload)
+        model_api.check_context(req)
+    except model_api.ApiError as e:
+        print(f"[model-api] rejected: {e.code or e.type} ({e.param})")   # no message text
+        return model_api.error_response(e)
+    headers = getattr(context, "request_headers", None) or {}
+    actor_id = model_api.header(headers, model_api.USER_ID_HEADER) or DEFAULT_ACTOR_ID
+    user_email = model_api.header(headers, model_api.USER_EMAIL_HEADER)   # E17: label only
+    session_id = getattr(context, "session_id", None)
+    record = {}
+    if req.get("tools"):   # E18: tool requests route per task
+        if not tool_tiers():
+            return model_api.error_response(model_api.ApiError(
+                500, "No model configured for this router can use tools. Ask the router administrator to use "
+                     "tool-capable tier models.", "server_error", code="tools_unavailable"))
+        events = run_model_api_tool_turn(req, actor_id, session_id, record, user_email)
+    else:
+        events = run_model_api_turn(req, actor_id, session_id, record, user_email)
+    if req["stream"]:
+        return model_api.stream_response(
+            model_api.stream(events, record, req["include_usage"], contextvars.copy_context()))
+    status, body = await asyncio.to_thread(model_api.complete, events, record)
+    return model_api.json_response(status, body)
+
+
+@app.entrypoint
+async def invoke(payload, context=None):
+    """AgentCore Runtime entrypoint.
+
+    Prompt payload (hosted UI; unchanged): {"prompt", "session_id"?, "actor_id"|"username"?,
+    "attachments"?} → streamed routing event dicts. With a session_id, prior turns are loaded
+    from AgentCore Memory and injected into the answer, and this exchange is appended back — so
+    context follows the conversation across whichever models the router lands on.
+    `attachments` (E9): [{"name", "data_b64"}].
+
+    E16: a payload with `messages` (no `prompt`) is a standard model-API request (OpenAI Chat
+    Completions, through the AgentCore Gateway) → a standard JSON or SSE response.
+
+    A request relayed by the gateway (it carries the gateway-set identity header) is served only
+    as a model-API request: the prompt payload takes its user and session from the payload, so a
+    gateway caller must never reach it (the interceptor rejects it first; this is the second check).
     """
     payload = payload or {}
+    if model_api.is_model_api(payload):
+        return await _invoke_model_api(payload, context)
+    if model_api.header(getattr(context, "request_headers", None) or {}, model_api.USER_ID_HEADER):
+        print("[model-api] rejected: prompt payload through the gateway")
+        return model_api.error_response(model_api.ApiError(
+            400, "This endpoint serves the Chat Completions API: send 'model' and 'messages'.",
+            param="messages", code="unsupported_request"))
+    return _invoke_prompt(payload)
+
+
+async def _invoke_prompt(payload: dict):
+    """The prompt (hosted UI) path — unchanged."""
     prompt = payload.get("prompt")
     if not prompt or not isinstance(prompt, str) or not prompt.strip():
         yield {"type": "error", "error": "Missing 'prompt' (non-empty string)"}
         return
     for event in run_turn(prompt, payload.get("session_id"),
                           payload.get("actor_id") or payload.get("username"),
-                          payload.get("attachments")):
+                          payload.get("attachments"), payload.get("user_email")):
         yield event
 
 

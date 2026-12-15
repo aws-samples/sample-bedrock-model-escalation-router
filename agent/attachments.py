@@ -35,9 +35,9 @@ from defusedxml import DefusedXmlException
 from defusedxml import ElementTree as SafeElementTree
 
 from config import ATTACHMENT_MAX_TOKENS, ATTACHMENT_MAX_TOTAL_BYTES
+from tokens import CHARS_PER_TOKEN, estimate_tokens  # noqa: F401  (estimate_tokens is used here and by callers)
 
 # Internal safety guards (not product limits).
-CHARS_PER_TOKEN = 3                      # deliberately conservative (English is ~4)
 PDF_MAX_PAGES = 2000                     # refuse absurd page counts before parsing
 DOCX_MAX_XML_BYTES = 64 * 1024 * 1024    # cap on decompressed word/document.xml
 DOCX_MAX_RATIO = 100                     # compression-ratio cap (zip-bomb guard)
@@ -70,10 +70,6 @@ class Document:
     text: str
     pages: int | None    # PDF only
     tokens: int          # estimate (conservative)
-
-
-def estimate_tokens(text: str) -> int:
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
 
 
 def _k(tokens: int) -> str:

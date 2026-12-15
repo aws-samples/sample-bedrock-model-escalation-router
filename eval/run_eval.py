@@ -10,11 +10,19 @@ Commands (run from router-service/):
   .venv/bin/python eval/run_eval.py run   [--runs N] [--only ID,ID] [--region R]
       Sends every case to the deployed Runtime and writes eval/results/<run-id>/
       (results.json + report.md with routing accuracy, cost, estimated savings).
+  .venv/bin/python eval/run_eval.py run --gateway [--token-file .api-token] [--only ID,ID]
+      The same cases through the model endpoint (E16: AgentCore Gateway, OpenAI Chat
+      Completions) as a standard client sends them: each turn carries the earlier turns as
+      messages. Compare with a Runtime run: report <gateway-run-id> --compare <runtime-run-id>.
+      Text only, so cases with attachments are skipped. Routing and cost only (no quality score).
   .venv/bin/python eval/run_eval.py score <run-id> [--region R]
       A few minutes after `run` (traces need time to reach CloudWatch): starts an AgentCore
       batch evaluation of the run's sessions, waits, and adds quality scores to the report.
   .venv/bin/python eval/run_eval.py report <run-id> [--compare <older-run-id>]
       Rebuilds report.md, optionally with a per-turn diff against an earlier run.
+
+  .venv/bin/python eval/run_eval.py agent [--only ag-01,ag-06] [--token-file .api-token]
+      E18: coding-agent tasks with tools through the model endpoint (eval/agent/; see agent_eval.py).
 
 Each run makes real Bedrock calls and writes eval sessions to Memory (actor eval-<run-id>).
 Only synthetic prompts and documents are used.
@@ -35,6 +43,8 @@ import re
 import statistics
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import boto3
@@ -142,28 +152,91 @@ def local_invoker(region: str, rt_id: str):
     return call
 
 
+class TokenRejected(Exception):
+    """The model endpoint refused the API token (expired or invalid): stop the run, keep its rows."""
+
+
+def gateway_invoker(region: str, token_file: str):
+    """--gateway: send each turn to the model endpoint (E16) as a standard Chat Completions client
+    does — the earlier turns as messages — and read routing from the response's x_router."""
+    record = os.path.join(ROOT, "gateway", ".deployed.json")
+    if not os.path.exists(record):
+        sys.exit("No model endpoint recorded (gateway/.deployed.json) — run scripts/deploy_gateway.sh first.")
+    if not os.path.exists(token_file):
+        sys.exit(f"No API token at {token_file} — run scripts/get_api_token.py (see README).")
+    gw = boto3.client("bedrock-agentcore-control", region_name=region).get_gateway(
+        gatewayIdentifier=json.load(open(record))["gateway_id"])
+    url = gw["gatewayUrl"].rstrip("/")
+    endpoint = (url.split("/mcp")[0] if "/mcp" in url else url) + "/inference/v1/chat/completions"
+    token = open(token_file).read().strip()
+
+    def call(messages: list) -> list:
+        req = urllib.request.Request(endpoint, method="POST", data=json.dumps(
+            {"model": "router", "messages": messages}).encode(), headers={
+            "Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r:
+                body = json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise TokenRejected()
+            raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
+        x = body.get("x_router") or {}
+        return [{"type": "meta", "final_tier": x.get("tier"), "final_model": x.get("model"),
+                 "escalation_path": x.get("escalation_path"), "score": x.get("score")},
+                {"type": "token", "text": body["choices"][0]["message"]["content"]},
+                {"type": "done", "cost": x.get("cost_usd"), "cost_if_top_tier": x.get("cost_if_top_tier_usd"),
+                 "judge_scores": x.get("judge_scores"), "tokens": body.get("usage")}]
+    return call, endpoint
+
+
 def run_cases(args) -> None:
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S") + ("-local" if args.local else "")
+    gateway = getattr(args, "gateway", False)
+    if args.local and gateway:
+        sys.exit("--local and --gateway are separate modes; pick one.")
+    mode = "local" if args.local else "gateway" if gateway else "runtime"
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S") + ("" if mode == "runtime" else f"-{mode}")
     arn, rt_id = runtime_arn(args.region)
     rt = boto3.client("bedrock-agentcore", region_name=args.region,
                       config=Config(read_timeout=600, retries={"max_attempts": 3}))
     local = local_invoker(args.region, rt_id) if args.local else None
+    api = gateway_invoker(args.region, args.token_file)[0] if gateway else None
     cases = load_cases(set(args.only.split(",")) if args.only else None)
+    skipped = []
+    if gateway:   # the model endpoint is text only
+        skipped = [c["id"] for c in cases if any(t.get("attachments") for t in c["turns"])]
+        cases = [c for c in cases if c["id"] not in skipped]
+        if skipped:
+            print(f"Skipping {len(skipped)} case(s) with attachments (the model endpoint is text only): "
+                  + ", ".join(skipped))
     actor = f"eval-{run_id}"
     started = dt.datetime.now(dt.timezone.utc)
     rows, sessions = [], []
     total_turns = sum(len(c["turns"]) for c in cases) * args.runs
     n = 0
+    stopped = None
     for run in range(1, args.runs + 1):
         for c in cases:
+            if stopped:
+                break
             sid = str(uuid.uuid4())  # one session per case per run; runtimeSessionId needs >= 33 chars
             sessions.append({"session_id": sid, "case_id": c["id"], "run": run})
+            messages = []   # --gateway: the conversation so far, as the client sends it
             for i, turn in enumerate(c["turns"], start=1):
                 n += 1
                 t0 = time.time()
                 try:
-                    events = local(sid, actor, turn) if local else invoke(rt, arn, sid, actor, turn)
+                    if api:
+                        messages.append({"role": "user", "content": turn["prompt"]})
+                        events = api(messages)
+                    else:
+                        events = local(sid, actor, turn) if local else invoke(rt, arn, sid, actor, turn)
                     err = next((e.get("error") for e in events if e.get("type") == "error"), None)
+                except TokenRejected:
+                    stopped = (f"the API token was rejected at {c['id']} turn {i} (expired?); "
+                               "get a new token and run the remaining cases with --only")
+                    n -= 1
+                    break
                 except Exception as e:  # keep going: one failing case must not stop the run
                     events, err = [], f"invoke failed: {e}"
                 meta = next((e for e in events if e.get("type") == "meta"), {})
@@ -186,15 +259,20 @@ def run_cases(args) -> None:
                     "answer": "".join(e.get("text", "") for e in events if e.get("type") == "token"),
                 }
                 rows.append(row)
+                if api:
+                    messages.append({"role": "assistant", "content": row["answer"]})
                 print(f"[{n}/{total_turns}] {c['id']} t{i}: expected {turn['expected_tier']} "
                       f"started {actual} → {row['verdict']}" + (f"  ({err})" if err else ""))
-    result = {"run_id": run_id, "mode": "local" if args.local else "runtime",
+    if stopped:
+        print(f"\nStopped: {stopped}.")
+    result = {"run_id": run_id, "mode": mode, "skipped_cases": skipped, "stopped": stopped,
               "region": args.region, "runtime_id": rt_id, "actor_id": actor,
               "started_at": started.isoformat(), "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
               "runs": args.runs, "sessions": sessions, "turns": rows, "quality": None}
     save(result)
-    print(f"\nRun {run_id} saved to eval/results/{run_id}/  "
-          f"(next, in ~5 minutes: eval/run_eval.py score {run_id})")
+    nxt = (f"compare: eval/run_eval.py report {run_id} --compare <runtime-run-id>" if mode == "gateway"
+           else f"next, in ~5 minutes: eval/run_eval.py score {run_id}" if mode == "runtime" else "routing and cost only")
+    print(f"\nRun {run_id} saved to eval/results/{run_id}/  ({nxt})")
 
 
 # --- quality (AgentCore Evaluations, batch) ---------------------------------
@@ -202,6 +280,8 @@ def score_run(args) -> None:
     result = load(args.run_id)
     if result.get("mode") == "local":
         sys.exit("Local runs have no exported traces, so they cannot be quality-scored (routing and cost only).")
+    if result.get("mode") == "gateway":
+        sys.exit("Model-endpoint runs keep no per-case sessions to score (routing and cost only).")
     region = result["region"]
     # Traces take a few minutes to reach CloudWatch; scoring earlier finds no spans.
     ready = dt.datetime.fromisoformat(result["finished_at"]) + dt.timedelta(minutes=TRACE_DELAY_MIN)
@@ -312,8 +392,15 @@ def build_report(result: dict, older: dict = None) -> str:
     top = sum(r["cost_if_top_tier"] or 0 for r in rows)
     lines = [f"# Routing evaluation — run {result['run_id']}", "",
              f"Runtime `{result['runtime_id']}` · {result['region']} · {n} turns "
-             f"({len(result['sessions'])} sessions, {result['runs']} run(s)) · started {result['started_at'][:19]}Z", "",
-             "## Routing accuracy", "",
+             f"({len(result['sessions'])} sessions, {result['runs']} run(s)) · started {result['started_at'][:19]}Z", ""]
+    if result.get("mode") == "gateway":
+        lines += ["Sent through the **model endpoint** (AgentCore Gateway, OpenAI Chat Completions): each turn "
+                  "carries the earlier turns as messages.", ""]
+        if result.get("skipped_cases"):
+            lines += [f"Skipped (attachments; the endpoint is text only): {', '.join(result['skipped_cases'])}", ""]
+    if result.get("stopped"):
+        lines += [f"**Incomplete:** {result['stopped']}.", ""]
+    lines += ["## Routing accuracy", "",
              f"- **Correct starting tier:** {by['ok']}/{n} ({pct(by['ok'], n)})",
              f"- **Under-routed** (started too low): {by['under']}  ·  **Over-routed** (started too high): "
              f"{by['over']}  ·  errors: {by['error']}", ""]
@@ -644,6 +731,34 @@ def load(run_id: str) -> dict:
     return json.load(open(path))
 
 
+def agent_cmd(args) -> None:
+    """E18: the agent-task evaluation through the model endpoint (see eval/agent_eval.py)."""
+    import agent_eval
+    _, endpoint = gateway_invoker(args.region, args.token_file)
+    call = agent_eval.endpoint_caller(endpoint, open(args.token_file).read().strip())
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-agent"
+    started = dt.datetime.now(dt.timezone.utc)
+    tasks, stopped = [], None
+    for c in agent_eval.load_cases(set(args.only.split(",")) if args.only else None):
+        try:
+            rows = agent_eval.run_case(call, c, args.max_steps)
+        except agent_eval.TokenRejected:
+            stopped = f"the API token was rejected at {c['id']} (expired?); re-run the rest with --only"
+            break
+        tasks += rows
+        for r in rows:
+            print(f"{r['case_id']} t{r['turn']}: expected {r['expected_tier']} started {r['start_tier']} → "
+                  f"{r['verdict']} · {r['steps']} steps" + (f"  ({r['error']})" if r["error"] else ""))
+    result = {"run_id": run_id, "kind": "agent", "region": args.region, "started_at": started.isoformat(),
+              "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(), "stopped": stopped, "tasks": tasks}
+    os.makedirs(run_dir(run_id), exist_ok=True)
+    with open(os.path.join(run_dir(run_id), "results.json"), "w") as f:
+        json.dump(result, f, indent=2)
+    with open(os.path.join(run_dir(run_id), "report.md"), "w") as f:
+        f.write(agent_eval.build_report(result) + (f"\n**Incomplete:** {stopped}.\n" if stopped else ""))
+    print(f"\nRun {run_id} saved to eval/results/{run_id}/")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="E10 routing evaluation")
     p.add_argument("--region", default=os.getenv("AWS_REGION", "us-west-2"))
@@ -653,6 +768,10 @@ def main() -> None:
     r.add_argument("--only", help="comma-separated case ids")
     r.add_argument("--local", action="store_true",
                    help="run this working copy's router code directly (nothing deployed; routing and cost only)")
+    r.add_argument("--gateway", action="store_true",
+                   help="send the cases through the model endpoint (E16) as a standard client; routing and cost only")
+    r.add_argument("--token-file", default=os.path.join(ROOT, ".api-token"),
+                   help="--gateway: file with the API access token (default: router-service/.api-token)")
     s = sub.add_parser("score", help="add AgentCore Evaluations quality scores to a run")
     s.add_argument("run_id")
     tr = sub.add_parser("traffic", help="evaluate real sessions from a past time window (E12)")
@@ -661,12 +780,18 @@ def main() -> None:
     tr.add_argument("--user-pool", help="Cognito user pool for resolving user emails (default: the UI's pool)")
     tr.add_argument("--volume", type=int, action="append",
                     help="monthly request volume to project costs at (repeatable; default 1,000,000 and 10,000,000)")
+    ag = sub.add_parser("agent", help="coding-agent tasks with tools through the model endpoint (E18)")
+    ag.add_argument("--only", help="comma-separated case ids (eval/agent/cases.yaml)")
+    ag.add_argument("--token-file", default=os.path.join(ROOT, ".api-token"))
+    ag.add_argument("--max-steps", type=int, default=12, help="tool-loop steps per task before giving up")
     rp = sub.add_parser("report", help="rebuild a run's report")
     rp.add_argument("run_id")
     rp.add_argument("--compare", help="earlier run id to diff against")
     args = p.parse_args()
     if args.cmd == "run":
         run_cases(args)
+    elif args.cmd == "agent":
+        agent_cmd(args)
     elif args.cmd == "score":
         score_run(args)
     elif args.cmd == "traffic":

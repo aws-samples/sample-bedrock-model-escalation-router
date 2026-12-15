@@ -36,9 +36,11 @@ _rt = boto3.client("bedrock-agentcore", region_name=REGION,
                    config=Config(read_timeout=900, connect_timeout=10, retries={"max_attempts": 1}))
 
 
-def turn_stream(prompt, session_id, actor_id, files=None):
+def turn_stream(prompt, session_id, actor_id, files=None, user_email=None):
     """Invoke the deployed AgentCore Runtime and yield its streamed event dicts."""
     body = {"prompt": prompt, "session_id": session_id, "actor_id": actor_id}
+    if user_email:  # E17: the verified sign-in email, for the router's Bedrock request labels only
+        body["user_email"] = user_email
     if files:  # raw bytes only — extraction happens in the agent
         body["attachments"] = [{"name": f.name, "data_b64": base64.b64encode(f.getvalue()).decode()}
                                for f in files]
@@ -131,7 +133,7 @@ if submitted:
         body = st.empty()
         answer, meta_text = [], ""
         try:
-            for event in turn_stream(prompt, st.session_state.session_id, actor_id, files):
+            for event in turn_stream(prompt, st.session_state.session_id, actor_id, files, user["email"]):
                 etype = event.get("type")
                 if etype == "status":  # progress while a judged answer is prepared
                     meta_line.caption(f"⏳ {event.get('text', '')}")

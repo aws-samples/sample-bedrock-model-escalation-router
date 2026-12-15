@@ -2,6 +2,9 @@
 #
 # Tear down everything the deploy scripts created for the AgentCore Model Escalation Router:
 #
+#   0. Model endpoint scripts/gateway_setup.py down: the AgentCore Gateway and its target, the
+#                     interceptor Lambda, its two IAM roles, and the API app client in the UI's
+#                     user pool (first: the client lives in that pool, the target calls the Runtime).
 #   1. Hosted UI      scripts/destroy_ui.sh: CloudFront, Lambda@Edge, ALB, Fargate, VPC, and the
 #                     Cognito user pool only if the stack created it (it asks its own confirm).
 #   2. Observability  the ModelRouter dashboards and the classifier fail-open alarm.
@@ -12,6 +15,10 @@
 #                     behind (Lambda@Edge replica logs in every region). KEEP_LOGS=1 keeps them.
 #
 # How the AgentCore resources are identified (they are not in a CloudFormation stack):
+#   - Model endpoint: the ids deploy_gateway.sh recorded in gateway/.deployed.json (or an explicit
+#     GATEWAY_ID=...). Each is checked (project tags, name, the gateway's role, interceptor, app
+#     client and user pool, its targets pointing at the recorded Runtime); any mismatch stops the
+#     script before deleting.
 #   - Runtime: the agent_id that deploy_agentcore.sh recorded in agent/.bedrock_agentcore.yaml.
 #     The script checks it is in this account, is named $AGENT_NAME, and still has the
 #     execution role recorded in that file. Any mismatch stops the script before deleting.
@@ -30,6 +37,7 @@
 #
 # Optional env: UI_STACK_NAME (RouterHostedUi)  AGENT_NAME (router)  DASHBOARD_NAME (ModelRouter)
 #               MEMORY_ID (only if the Runtime is already gone)  KEEP_LOGS=1
+#               GATEWAY_ID (only if gateway/.deployed.json is missing)
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,6 +49,9 @@ AGENT_NAME="${AGENT_NAME:-router}"
 DASHBOARD="${DASHBOARD_NAME:-ModelRouter}"
 ALARM="ModelRouter-ClassifierFailOpen"
 KEEP_LOGS="${KEEP_LOGS:-0}"
+GW_RECORD="$ROOT/gateway/.deployed.json"
+GW_SETUP="$ROOT/scripts/gateway_setup.py"
+PY="$ROOT/.venv/bin/python"
 
 DRY_RUN=0; REGION_ARG=""
 for a in "$@"; do case "$a" in --dry-run) DRY_RUN=1 ;; *) REGION_ARG="$a" ;; esac; done
@@ -57,9 +68,17 @@ ACCOUNT=$(aws sts get-caller-identity --query Account --output text 2>/dev/null)
   || die "AWS credentials not configured/expired. Log in and re-run."
 REGION="${REGION_ARG:-${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}}"
 REGION="${REGION:-us-west-2}"
-export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AGENTCORE_SUPPRESS_RECOMMENDATION=1
+export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AGENTCORE_SUPPRESS_RECOMMENDATION=1 KEEP_LOGS
 
 # --- Find what exists --------------------------------------------------------
+# Model endpoint: only what deploy_gateway.sh recorded (or GATEWAY_ID), verified by gateway_setup.py.
+GW_RECORDED=0; GW_PLAN=""
+if [ -f "$GW_RECORD" ] || [ -n "${GATEWAY_ID:-}" ]; then
+  GW_RECORDED=1
+  [ -x "$PY" ] || die "A model endpoint is recorded, but the venv is missing ($PY). Create it (scripts/deploy_agentcore.sh step 2) and re-run."
+  GW_PLAN=$("$PY" "$GW_SETUP" plan 2>&1) || { printf '%s\n' "$GW_PLAN" >&2; die "Model endpoint check failed (above). Nothing was deleted."; }
+fi
+
 ui_status() {
   aws cloudformation describe-stacks --stack-name "$UI_STACK" \
     --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo GONE
@@ -133,6 +152,12 @@ fi
 
 # --- Plan --------------------------------------------------------------------
 bold "Plan for $ACCOUNT / $REGION"
+if [ "$GW_RECORDED" = 1 ]; then
+  info "Model endpoint (gateway; recorded ids, verified):"
+  printf '%s\n' "$GW_PLAN" | sed 's/^ */               /'
+else
+  info "Model endpoint none recorded (gateway/.deployed.json not found)"
+fi
 info "UI stack     ${UI_STACK} ($UI_STATUS)$( [ "$UI_STATUS" = GONE ] && echo ' - nothing to do' || echo ' - destroy_ui.sh asks its own confirm')"
 info "Dashboards   ${DASHES:-none found}"
 info "Alarm        $( [ "$ALARM_COUNT" != 0 ] && echo "$ALARM" || echo 'none found')"
@@ -155,7 +180,7 @@ if [ -n "$RT_ID" ] && [ -z "$ROLE_SHARED" ] && [ -x "$AGENTCORE" ]; then
 fi
 echo
 if [ "$DRY_RUN" = 1 ]; then echo "Dry run - nothing deleted."; exit 0; fi
-if [ "$UI_STATUS" = GONE ] && [ -z "$DASHES" ] && [ "$ALARM_COUNT" = 0 ] && [ -z "$RT_ID" ] \
+if [ "$GW_RECORDED" = 0 ] && [ "$UI_STATUS" = GONE ] && [ -z "$DASHES" ] && [ "$ALARM_COUNT" = 0 ] && [ -z "$RT_ID" ] \
    && [ -z "$MEM_ID" ] && [ -z "$RT_LOGS" ] && [ "$KEEP_LOGS" = 1 ]; then
   echo "Nothing to delete."; exit 0
 fi
@@ -164,8 +189,18 @@ read -r -p "  Type DESTROY to confirm: " confirm
 
 FAILED=0
 
+# --- 0. Model endpoint (before the UI pool and the Runtime it depends on) -----
+bold "==> 1/6 Model endpoint (gateway)"
+if [ "$GW_RECORDED" = 0 ]; then
+  info "none recorded"
+elif "$PY" "$GW_SETUP" down; then
+  info "model endpoint removed"
+else
+  die "Model endpoint teardown failed (above). Nothing else was deleted; fix and re-run."
+fi
+
 # --- 1. Hosted UI ------------------------------------------------------------
-bold "==> 1/5 Hosted UI"
+bold "==> 2/6 Hosted UI"
 if [ "$UI_STATUS" = GONE ]; then
   info "already gone"
 else
@@ -180,7 +215,7 @@ else
 fi
 
 # --- 2. Dashboards and alarm -------------------------------------------------
-bold "==> 2/5 Dashboards and alarm"
+bold "==> 3/6 Dashboards and alarm"
 if [ -n "$DASHES" ]; then
   # shellcheck disable=SC2086  # intentional split: dashboard names have no spaces
   if aws cloudwatch delete-dashboards --dashboard-names $DASHES; then info "deleted dashboards: $DASHES"
@@ -196,7 +231,7 @@ else
 fi
 
 # --- 3. AgentCore Memory (before the Runtime, so its id is never lost) -------
-bold "==> 3/5 AgentCore Memory"
+bold "==> 4/6 AgentCore Memory"
 if [ -z "$MEM_ID" ]; then
   info "no Memory to delete"
 elif aws bedrock-agentcore-control delete-memory --memory-id "$MEM_ID" >/dev/null; then
@@ -206,7 +241,7 @@ else
 fi
 
 # --- 4. AgentCore Runtime ----------------------------------------------------
-bold "==> 4/5 AgentCore Runtime"
+bold "==> 5/6 AgentCore Runtime"
 if [ -z "$RT_ID" ]; then
   info "no Runtime recorded - already gone"
 elif [ -n "$ROLE_SHARED" ]; then
@@ -228,7 +263,7 @@ else
 fi
 
 # --- 5. Log groups -----------------------------------------------------------
-bold "==> 5/5 Log groups"
+bold "==> 6/6 Log groups"
 del_log() {  # region, log group
   if aws logs delete-log-group --region "$1" --log-group-name "$2"; then info "deleted $2 ($1)"
   else warn "could not delete $2 ($1)"; FAILED=1; fi

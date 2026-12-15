@@ -96,6 +96,9 @@ MEM_ARN="arn:aws:bedrock-agentcore:${REGION}:${ACCOUNT}:memory/${MEM_ID}"
 info "Memory: $MEM_ID"
 
 # --- 4. Configure ------------------------------------------------------------
+# -rha: the Runtime accepts the caller-identity and email headers set by the optional model-API
+# gateway (scripts/deploy_gateway.sh, E16; the email is a request label only, E17). Additive: the
+# hosted UI does not send them and is unaffected.
 bold "==> 4/7 Configure (direct code deploy; using our own Memory)"
 # On a redeploy, reuse the live Runtime's execution role (re-running configure would
 # otherwise reset it to auto-create and could mint a second role). First deploy: auto-create.
@@ -115,6 +118,7 @@ fi
 # `yes` is SIGPIPE'd when configure exits; guard it so `set -o pipefail` doesn't misreport.
 ( cd "$AGENT_DIR" && { yes "" 2>/dev/null || true; } | "$AGENTCORE" configure \
     -e agent.py -n "$AGENT_NAME" -dm -rf requirements.txt ${ROLE_ARGS[@]+"${ROLE_ARGS[@]}"} \
+    -rha "X-Amzn-Bedrock-AgentCore-Runtime-Custom-UserId,X-Amzn-Bedrock-AgentCore-Runtime-Custom-UserEmail" \
     >/tmp/agentcore-configure.log 2>&1 ) \
   || { tail -20 /tmp/agentcore-configure.log; die "configure failed."; }
 info "configured (agent/.bedrock_agentcore.yaml)"

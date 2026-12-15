@@ -208,9 +208,19 @@ engineering = [
     {"type": "log", "x": 0, "y": 39, "width": 24, "height": 9, "properties": {
         "region": R, "title": "Recent requests (drill down by session_id / request_id)", "view": "table",
         "query": f"SOURCE '{LG}' | filter ispresent(Turns) or ispresent(AttachmentRejected)"
-                 " | fields @timestamp, session_id, request_id, StartModel, FinalModel, score, doc_task,"
-                 " CostUSD, CostIfTopTierUSD, LatencyMs, JudgeScore, ClassifierFailOpen, rejection_reason"
-                 " | sort @timestamp desc | limit 100"}},
+                 " | fields @timestamp, coalesce(client, 'hosted-ui') as client, session_id, request_id, StartModel,"
+                 " FinalModel, score, doc_task, CostUSD, CostIfTopTierUSD, LatencyMs, JudgeScore, ClassifierFailOpen,"
+                 " rejection_reason | sort @timestamp desc | limit 100"}},
+    # E16: requests through the model endpoint carry client = "model-api" (a log property); hosted-UI
+    # requests have none. Routing is the same for both; this shows where traffic comes from.
+    {"type": "log", "x": 0, "y": 48, "width": 24, "height": 6, "properties": {
+        "region": R, "title": "Requests by client: hosted UI vs. model endpoint (selected range; evaluation traffic excluded)",
+        "view": "table",
+        "query": f"SOURCE '{LG}' | filter ispresent(Turns) and actor_id not like /^eval-/"
+                 " | fields coalesce(client, 'hosted-ui') as source"
+                 " | stats count(*) as requests, count_distinct(actor_id) as users, sum(Escalations) as escalation_steps,"
+                 " sum(InputTokens) + sum(OutputTokens) as tokens, sum(CostUSD) as cost_usd,"
+                 " sum(CostIfTopTierUSD) as cost_if_top_tier_usd by source"}},
 ]
 print(json.dumps({"start": "-PT24H", "widgets": executive}))
 print(json.dumps({"start": "-PT24H", "widgets": engineering}))

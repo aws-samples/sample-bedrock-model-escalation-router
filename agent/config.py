@@ -12,17 +12,22 @@ import os
 AWS_REGION = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
 
 # Curated Bedrock model catalog, keyed by model ID. Prices are USD per 1K tokens
-# (input / output). Ordered lowest-cost → most capable.
+# (input / output). Ordered lowest-cost → most capable. `context_window` (input + answer) and
+# `max_output` (longest answer) in tokens, from the Bedrock model cards (verified 2026-12-11;
+# max_output rounded up, K = 1024, so the answer room errs large). They set the model-API
+# request limit (E16); never a routing input. `tool_use` / `tool_use_streaming` (E18): tool calling
+# through Converse / ConverseStream, set only where a live check passed (2026-12-14,
+# sandbox/e18-tool-check); absent = not usable for tool requests.
 MODEL_CATALOG = {
-    "us.amazon.nova-micro-v1:0": {"label": "Nova Micro", "cost_per_1k_input": 0.000035, "cost_per_1k_output": 0.00014},
-    "us.amazon.nova-lite-v1:0": {"label": "Nova Lite", "cost_per_1k_input": 0.00006, "cost_per_1k_output": 0.00024},
-    "us.amazon.nova-pro-v1:0": {"label": "Nova Pro", "cost_per_1k_input": 0.0008, "cost_per_1k_output": 0.0032},
-    "us.anthropic.claude-haiku-4-5-20251001-v1:0": {"label": "Claude Haiku 4.5", "cost_per_1k_input": 0.001, "cost_per_1k_output": 0.005},
-    "us.meta.llama3-3-70b-instruct-v1:0": {"label": "Llama 3.3 70B", "cost_per_1k_input": 0.00072, "cost_per_1k_output": 0.00072},
-    "us.meta.llama4-maverick-17b-instruct-v1:0": {"label": "Llama 4 Maverick", "cost_per_1k_input": 0.00024, "cost_per_1k_output": 0.00097},
-    "us.mistral.pixtral-large-2502-v1:0": {"label": "Mistral Pixtral Large", "cost_per_1k_input": 0.002, "cost_per_1k_output": 0.006},
-    "us.anthropic.claude-sonnet-4-6": {"label": "Claude Sonnet 4.6", "cost_per_1k_input": 0.003, "cost_per_1k_output": 0.015},
-    "us.anthropic.claude-opus-4-8": {"label": "Claude Opus 4.8", "cost_per_1k_input": 0.015, "cost_per_1k_output": 0.075},
+    "us.amazon.nova-micro-v1:0": {"label": "Nova Micro", "cost_per_1k_input": 0.000035, "cost_per_1k_output": 0.00014, "context_window": 128_000, "max_output": 10_240, "tool_use": True, "tool_use_streaming": True},
+    "us.amazon.nova-lite-v1:0": {"label": "Nova Lite", "cost_per_1k_input": 0.00006, "cost_per_1k_output": 0.00024, "context_window": 300_000, "max_output": 10_240, "tool_use": True, "tool_use_streaming": True},
+    "us.amazon.nova-pro-v1:0": {"label": "Nova Pro", "cost_per_1k_input": 0.0008, "cost_per_1k_output": 0.0032, "context_window": 300_000, "max_output": 10_240, "tool_use": True, "tool_use_streaming": True},
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0": {"label": "Claude Haiku 4.5", "cost_per_1k_input": 0.001, "cost_per_1k_output": 0.005, "context_window": 200_000, "max_output": 65_536, "tool_use": True, "tool_use_streaming": True},
+    "us.meta.llama3-3-70b-instruct-v1:0": {"label": "Llama 3.3 70B", "cost_per_1k_input": 0.00072, "cost_per_1k_output": 0.00072, "context_window": 128_000, "max_output": 4_096},
+    "us.meta.llama4-maverick-17b-instruct-v1:0": {"label": "Llama 4 Maverick", "cost_per_1k_input": 0.00024, "cost_per_1k_output": 0.00097, "context_window": 1_000_000, "max_output": 8_192},
+    "us.mistral.pixtral-large-2502-v1:0": {"label": "Mistral Pixtral Large", "cost_per_1k_input": 0.002, "cost_per_1k_output": 0.006, "context_window": 128_000, "max_output": 16_384, "tool_use": True},
+    "us.anthropic.claude-sonnet-4-6": {"label": "Claude Sonnet 4.6", "cost_per_1k_input": 0.003, "cost_per_1k_output": 0.015, "context_window": 1_000_000, "max_output": 65_536, "tool_use": True, "tool_use_streaming": True},
+    "us.anthropic.claude-opus-4-8": {"label": "Claude Opus 4.8", "cost_per_1k_input": 0.015, "cost_per_1k_output": 0.075, "context_window": 1_000_000, "max_output": 131_072, "tool_use": True, "tool_use_streaming": True},
 }
 
 # --- Prompt caching (E14) ---

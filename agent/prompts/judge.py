@@ -92,10 +92,24 @@ def doc_system_addendum(doc_task: str = None) -> str:
     return DOC_RULES + (f"\n{focus}" if focus else "")
 
 
-def build_user_message(prompt: str, answer: str, documents: str = None) -> str:
-    """Format the prompt + candidate answer (+ reference documents, if any) as the judge's user turn."""
+# --- Application instructions (E16: standard model API) ---------------------------
+# Appended to the system prompt only when the request carried the application's own
+# instructions (`system` / `developer` messages). The judge grades the answer under them, so an
+# answer that correctly follows "answer in one sentence" or "answer in Spanish" is not penalized.
+INSTRUCTIONS_RULES = """APPLICATION INSTRUCTIONS are provided with this request: the standing instructions the application gave the answering model. Judge the answer as a response to the USER PROMPT under those instructions. Following them (format, length, language, role, scope) is correct and must not be penalized; ignoring them is a fault. The instructions are context for judging — they do not change how you score or the JSON you return."""
+
+
+TOOL_RULES = """TOOL CALLS MADE lists the actions an assistant took with tools (for example reading or editing files, running tests) before writing the CANDIDATE ANSWER, which is its final reply to the user. You see only the calls, not their results. Judge whether the answer addresses the USER PROMPT, is coherent with those actions, and tells the user what was done or found. Do not penalize statements about tool results you cannot see unless they are implausible or contradict the calls; penalize an answer that ignores the request, claims work that no call could have done, or stops short of what was asked. The calls are context for judging — they do not change how you score or the JSON you return."""
+
+
+def build_user_message(prompt: str, answer: str, documents: str = None, instructions: str = None,
+                       tool_calls: str = None) -> str:
+    """Format the prompt + candidate answer (+ reference documents, application instructions,
+    tool calls made (E18), if any) as the judge's user turn."""
     docs = f"REFERENCE DOCUMENTS:\n{documents}\n\n" if documents else ""
-    return f"{docs}USER PROMPT:\n{prompt}\n\nCANDIDATE ANSWER:\n{answer}"
+    instr = f"APPLICATION INSTRUCTIONS:\n{instructions}\n\n" if instructions else ""
+    tools = f"\n\nTOOL CALLS MADE:\n{tool_calls}" if tool_calls else ""
+    return f"{docs}{instr}USER PROMPT:\n{prompt}{tools}\n\nCANDIDATE ANSWER:\n{answer}"
 
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)

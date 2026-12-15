@@ -17,7 +17,10 @@ into their own AWS account.
 
 ## 1. Get the code
 ```bash
-git clone https://github.com/aws-samples/sample-bedrock-model-escalation-router.git
+git clone git@ssh.gitlab.aws.dev:rskadiri/Ctrl-AI-Del.git
+cd Ctrl-AI-Del
+git checkout router-agentcore
+cd router-service
 ```
 
 ## 2. Deploy
@@ -72,6 +75,40 @@ Then:
 More users: `scripts/add_ui_user.sh <email>`. Remove only the UI: `scripts/destroy_ui.sh` (keeps a
 reused pool). Remove everything: see [Teardown](#5-teardown).
 
+### Model endpoint (optional; OpenAI-compatible clients)
+Lets applications and tools that use the OpenAI Chat Completions API call the router with a base
+URL, an API key, and model `router`. **Needs:** the router and the hosted UI deployed first (the
+endpoint reuses the UI's user pool and access group, so the same users can use it).
+```bash
+scripts/deploy_gateway.sh us-west-2
+```
+The script checks that the router accepts the identity header the gateway sets, creates an API
+app client in the UI's user pool, the interceptor Lambda and the roles, then the AgentCore Gateway.
+It **checks that an anonymous request is refused (`401`) before connecting the gateway to the
+router**, and again after; it stops with an error otherwise. It prints the **base URL** and the
+**API client id**, and records the ids it created in `gateway/.deployed.json` (used by teardown).
+Re-running it updates everything in place; re-run it after changing the router's tier models or
+`MAX_ESCALATION_TIER`, so the gateway's request check uses the same size limit
+(`scripts/deploy_gateway.sh status` reports whether they match).
+
+Then, from `router-service/`:
+1. Get an API key (a user's access token, valid 60 minutes; sign in in the browser):
+   `.venv/bin/python scripts/get_api_token.py --pool-id <user pool id> --client-id <API client id> > .api-token`
+   On a remote machine, first forward the sign-in callback port: `ssh -L 8976:localhost:8976 <host>`.
+2. Send a request (more examples, streaming, and the SDK: README → *Use the router as a model endpoint*):
+   ```bash
+   curl -s <base URL>/chat/completions -H "Authorization: Bearer $(cat .api-token)" \
+     -H "Content-Type: application/json" \
+     -d '{"model":"router","messages":[{"role":"user","content":"What is the capital of France?"}]}'
+   ```
+
+**Pass:** the response is a `chat.completion` with `x_router.tier` 1; the same request without the
+`Authorization` header returns `401`; a request with an unsupported field (for example
+`"temperature":0.2`) returns `400 unsupported_parameter`. To compare routing with the Runtime path:
+`.venv/bin/python eval/run_eval.py run --gateway`, then `eval/run_eval.py report <run-id> --compare <runtime-run-id>`.
+
+Remove only the endpoint: `scripts/deploy_gateway.sh destroy us-west-2`.
+
 ## 4. Inspect (optional)
 ```bash
 cd agent && ../.venv/bin/agentcore status
@@ -90,11 +127,12 @@ What it removes, in order:
 
 | Step | Removes |
 |---|---|
-| 1. Hosted UI | The `RouterHostedUi` stack via `scripts/destroy_ui.sh`: CloudFront, Lambda@Edge, ALB, Fargate, VPC, and the Cognito user pool **only if the stack created it** (a reused pool is kept). It asks its own confirmation. |
-| 2. Observability | The `ModelRouter` and `ModelRouter-Engineering` dashboards and the `ModelRouter-ClassifierFailOpen` alarm. |
-| 3. Memory | The AgentCore Memory the Runtime uses, including all stored conversations. |
-| 4. Runtime | `agentcore destroy`: the Runtime, its endpoint, code artifacts in S3, the CodeBuild project, and the execution role with its `RouterMemoryAccess` policy. |
-| 5. Logs | The Runtime log groups, and the Lambda log groups the UI stack leaves behind (Lambda@Edge replica logs in every region). Set `KEEP_LOGS=1` to keep them. |
+| 1. Model endpoint | The AgentCore Gateway and its target, the interceptor Lambda, its two IAM roles, and the API app client in the UI's user pool (the pool, the UI's client and the users are kept). First, because the client lives in the UI's pool and the target calls the Runtime. Skipped if none was deployed. |
+| 2. Hosted UI | The `RouterHostedUi` stack via `scripts/destroy_ui.sh`: CloudFront, Lambda@Edge, ALB, Fargate, VPC, and the Cognito user pool **only if the stack created it** (a reused pool is kept). It asks its own confirmation. |
+| 3. Observability | The `ModelRouter` and `ModelRouter-Engineering` dashboards and the `ModelRouter-ClassifierFailOpen` alarm. |
+| 4. Memory | The AgentCore Memory the Runtime uses, including all stored conversations. |
+| 5. Runtime | `agentcore destroy`: the Runtime, its endpoint, code artifacts in S3, the CodeBuild project, and the execution role with its `RouterMemoryAccess` policy. |
+| 6. Logs | The Runtime log groups, the interceptor's log group, and the Lambda log groups the UI stack leaves behind (Lambda@Edge replica logs in every region). Set `KEEP_LOGS=1` to keep them. |
 
 Kept on purpose because they are shared: the CDK bootstrap stack, the AgentCore S3 sources
 bucket, and the account-wide `aws/spans` log group.
@@ -107,23 +145,36 @@ uses only the IDs the deploy recorded, never a lookup by name:
 - **Memory:** the `AGENTCORE_MEMORY_ID` set on that Runtime. It is deleted before the Runtime so
   its ID is never lost.
 - **Execution role:** kept if another Runtime in the region uses it.
+- **Model endpoint:** the ids `scripts/deploy_gateway.sh` recorded in `gateway/.deployed.json`.
+  Before deleting, the script checks that each resource is in the current account and region and
+  carries the project's tags, that the gateway still uses the recorded role, interceptor, app
+  client and user pool, and that its target points at the recorded Runtime. Any mismatch stops
+  the script before anything is deleted.
 
 **If you used custom names at deploy time**, set the same `AGENT_NAME`, `UI_STACK_NAME` or
 `DASHBOARD_NAME` when you run the teardown. On a fresh copy of the code (no
 `agent/.bedrock_agentcore.yaml`), the Runtime is skipped; delete it in the console and pass
-`MEMORY_ID=<id>` to remove the Memory.
+`MEMORY_ID=<id>` to remove the Memory. Without `gateway/.deployed.json`, the model endpoint is
+skipped; pass `GATEWAY_ID=<id>` to remove it (its other resources are taken from the gateway and
+checked the same way).
 
 **If the UI stack fails on the Lambda@Edge functions**, CloudFront hasn't released their replicas
 yet. The script still removes everything else and says the UI is not finished. Wait ~1 hour
 (sometimes longer) and run `scripts/destroy_all.sh <region>` again; it skips what is already gone.
 
-To remove only the hosted UI and keep the agent: `scripts/destroy_ui.sh <region>`.
+To remove only the hosted UI and keep the agent: `scripts/destroy_ui.sh <region>`. To remove only
+the model endpoint: `scripts/deploy_gateway.sh destroy <region>`.
 
 ## Who can invoke it
 Inbound auth is **IAM** by default: a caller needs `bedrock-agentcore:InvokeAgentRuntime`
 on the runtime ARN. Grant it only to allowed roles/users (least privilege). For
 end-users or non-AWS callers, re-run `agentcore configure` with an OAuth authorizer
 (Cognito/OIDC) and callers present a JWT instead. See README for details.
+
+The optional **model endpoint** is the paved path for end users: the AgentCore Gateway accepts
+only access tokens from the hosted UI's user pool and its API app client; its interceptor verifies
+each token again, applies the UI's access-group rule, and sets the user identity from the token.
+Only the gateway's role can invoke the Runtime on those users' behalf.
 
 ## Permissions the deployer needs (if not using an administrator role)
 Each deploy step needs only the permissions below, limited to the router's own resources.
@@ -152,7 +203,21 @@ Each deploy step needs only the permissions below, limited to the router's own r
   them; CloudFormation creates the resources with those roles, so the person deploying does not need
   broad permissions on each service.
 
+**Model endpoint** (`scripts/deploy_gateway.sh`)
+- **AgentCore:** create, update, read and tag the gateway and its target; read the router's Runtime
+  (its identity-header setting and tier settings) — limited to gateways named `router-gw*` and the
+  router's Runtime.
+- **IAM:** create, tag and update the gateway role and the interceptor role and their inline
+  policies, and pass them to AgentCore and Lambda — limited to roles named `router-gw-*`.
+- **Lambda:** create, update, read and tag the interceptor function — limited to `router-gw-interceptor`.
+- **Cognito:** list, create, update and describe app clients in the UI's user pool — limited to that pool.
+  The interceptor's own role may read users (`AdminGetUser`) in that pool only, to label requests
+  with the signed-in user's email.
+
 **Teardown** (`scripts/destroy_all.sh`)
+- **Model endpoint:** read the recorded resources and their tags, and delete the gateway target,
+  the gateway, the interceptor function, the two `router-gw-*` roles and their inline policies, the
+  API app client in the UI's pool, and the interceptor's log group.
 - **AgentCore:** read, list and delete the router's Runtime and Memory.
 - **IAM:** delete the execution role's inline policy and the role — limited to roles named
   `AmazonBedrockAgentCoreSDKRuntime-<region>-*`.

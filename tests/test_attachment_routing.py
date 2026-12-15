@@ -43,7 +43,7 @@ class FakeRouting:
     def __init__(self, v):
         self.v, self.calls = v, {"classify": [], "answer": [], "stream": [], "judge": []}
 
-    def classify(self, prompt, doc_mode=False):
+    def classify(self, prompt, doc_mode=False, **_kw):   # E17: labels
         self.calls["classify"].append((prompt, doc_mode))
         return {"verdict": self.v, "in": 10, "out": 5}
 
@@ -54,18 +54,18 @@ class FakeRouting:
         assert doc_context is None, "E15: no per-turn document context for the answer call"
         return "\n\n".join(preamble) if preamble else None
 
-    def answer(self, prompt, model_id, history, doc_context=None, preamble=None, stable=True):
+    def answer(self, prompt, model_id, history, doc_context=None, preamble=None, stable=True, **_kw):
         self.calls["answer"].append(self._seen(doc_context, preamble))
         self.calls.setdefault("answer_prompt", []).append(prompt)
         return {"text": "answer", "in": 10, "out": 5}
 
-    def stream(self, prompt, model_id, history, doc_context=None, preamble=None, stable=True):
+    def stream(self, prompt, model_id, history, doc_context=None, preamble=None, stable=True, **_kw):
         self.calls["stream"].append(self._seen(doc_context, preamble))
         self.calls.setdefault("answer_prompt", []).append(prompt)
         yield "streamed", None
         yield "", (10, 5)
 
-    def judge(self, prompt, candidate, documents=None, doc_task=None):
+    def judge(self, prompt, candidate, documents=None, doc_task=None, **_kw):
         self.calls["judge"].append((documents, doc_task))
         return {"verdict": {"score": 0.95, "reason": "ok"}, "in": 10, "out": 5}
 
@@ -136,7 +136,7 @@ class DocumentRoutingTests(unittest.TestCase):
         history = [{"role": "user", "text": "earlier"}, {"role": "assistant", "text": "reply"}]
         raw, ctx = verdict(score=1, needs_history=True), verdict(score=4)
         f = FakeRouting(raw)
-        f.classify = lambda p, doc_mode=False: {"verdict": raw if "Conversation so far" not in p else ctx,
+        f.classify = lambda p, doc_mode=False, **_kw: {"verdict": raw if "Conversation so far" not in p else ctx,
                                                  "in": 1, "out": 1}
         m = meta_of(f.run("go deeper on that", history=history))
         self.assertTrue(m["reclassified"])
@@ -290,7 +290,7 @@ class RunTurnTests(unittest.TestCase):
     def test_document_turn_stores_doc_card_marker_and_counts_card_cost(self):
         f = FakeRouting(verdict(score=0, doc_task="summarize"))
         ps = f.patches() + [
-            mock.patch.object(agent, "make_card", lambda d: {"card": "CARD", "in": 1000, "out": 100}),
+            mock.patch.object(agent, "make_card", lambda d, labels=None: {"card": "CARD", "in": 1000, "out": 100}),
             mock.patch.object(memory, "enabled", lambda: True),
             mock.patch.object(memory, "get_history", lambda a, s: []),
             mock.patch.object(memory, "get_documents", lambda a, s: []),
@@ -418,7 +418,7 @@ class FollowUpRatingTests(unittest.TestCase):
     def routing(self, raw, in_context):
         f = FakeRouting(raw)
         f.calls["classify"] = []
-        def classify(p, doc_mode=False):
+        def classify(p, doc_mode=False, **_kw):
             f.calls["classify"].append((p, doc_mode))
             return {"verdict": in_context if "Conversation so far" in p else raw, "in": 1, "out": 1}
         f.classify = classify
