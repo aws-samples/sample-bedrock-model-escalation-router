@@ -1,2 +1,0 @@
-strands-agents>=1.44.0
-boto3>=1.34.0

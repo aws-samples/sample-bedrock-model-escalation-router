@@ -1,0 +1,65 @@
+
+=== doc → unrelated: healthy eating (reported)
+    prompt: 'what should I eat to stay healthy?'
+    classify[raw]: score 3 needs_history=True topic_changed=True
+    classify[in-context]: score 0 needs_history=False topic_changed=True
+    path: Nova Pro | reclassified=True | docs={'full': [], 'cards': []} | cost $0.001253
+
+=== doc → unrelated: capital
+    prompt: 'What is the capital of Japan?'
+    classify[raw]: score 0 needs_history=False topic_changed=True
+    path: Nova Pro | reclassified=False | docs={'full': [], 'cards': []} | cost $0.000818
+
+=== doc → related follow-up
+    prompt: 'What does the agreement say about payment terms?'
+    classify[raw]: score 4 needs_history=True topic_changed=False
+    classify[in-context]: score 4 needs_history=True topic_changed=False
+    path: Claude Sonnet 4.6 | reclassified=True | docs={'full': ['msa_contract.md'], 'cards': []} | cost $0.005931
+    judge[with-history]: 0.75 — The answer provides a detailed summary of the payment terms but includes an unsupported claim about the impact of fee increases.
+
+=== doc → thanks
+    prompt: 'thanks!'
+    classify[raw]: score 5 needs_history=True topic_changed=False
+    classify[in-context]: score 1 needs_history=True topic_changed=False
+    path: Nova Pro | reclassified=True | docs={'full': ['msa_contract.md'], 'cards': []} | cost $0.001433
+    judge[with-history]: 0.75 — The answer correctly identifies and elaborates on key risks for the customer but incorrectly states the termination notice period for the customer.
+
+=== hard text → unrelated simple
+    prompt: 'what should I eat to stay healthy?'
+    classify[raw]: score 4 needs_history=False topic_changed=False
+    path: Claude Sonnet 4.6 | reclassified=False | docs=None | cost $0.006902
+    judge[question-only]: 0.95 — The answer provides comprehensive, accurate, and well-structured guidelines for healthy eating, covering all necessary aspects.
+
+=== hard text → real follow-up
+    prompt: 'go deeper on the idempotency part'
+    classify[raw]: score 5 needs_history=False topic_changed=False
+    classify[in-context]: score 5 needs_history=True topic_changed=False
+    path: Claude Sonnet 4.6 | reclassified=True | docs=None | cost $0.051988
+    judge[with-history]: 0.95 — The answer provides a comprehensive and detailed explanation of idempotency in the context of a multi-region active-active payments API, including the architecture, imple
+
+=== transform → no-work reply (reported)
+    prompt: 'No. Ok thanks'
+    classify[raw]: score 1 needs_history=True topic_changed=False
+    classify[in-context]: score 5 needs_history=True topic_changed=False
+    path: Claude Sonnet 4.6 -> Claude Opus 4.8 | reclassified=True | docs={'full': ['msa_contract.md'], 'cards': []} | cost $0.023831
+    judge[with-history]: 0.0 — The answer does not address the request to convert the agreement into slides for a presentation.
+
+=== invoice → quick lookup (must stay judged)
+    prompt: "what's the total due?"
+    classify[raw]: score 2 needs_history=True topic_changed=False
+    classify[in-context]: score 3 needs_history=True topic_changed=False
+    path: Nova Pro | reclassified=True | docs={'full': ['invoice_cloud.txt'], 'cards': []} | cost $0.000744
+    judge[with-history]: 1.0 — The answer is complete, accurate, and provides the exact total due as per the invoice document.
+
+=== doc → explain a concept from the doc
+    prompt: 'explain the liability cap from the doc'
+    classify[raw]: score 4 needs_history=True topic_changed=False
+    classify[in-context]: score 4 needs_history=True topic_changed=False
+    path: Claude Sonnet 4.6 -> Claude Opus 4.8 | reclassified=True | docs={'full': ['msa_contract.md'], 'cards': []} | cost $0.066257
+    judge[with-history]: 0.55 — The answer provides a detailed explanation of the liability cap, but it includes unsupported claims and goes beyond the scope of the request.
+
+=== hard bug → 'fix it' (must stay high)
+    prompt: 'fix it'
+    classify[raw]: score 0 needs_history=False topic_changed=True
+    classify[in-context]: score 9 needs_history=True topic_changed=False
+    path: Claude Opus 4.8 | reclassified=True | docs=None | cost $0.103908
