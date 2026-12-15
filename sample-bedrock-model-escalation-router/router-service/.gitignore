@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# AgentCore local deploy/build state (account-specific — do not commit)
+**/.bedrock_agentcore.yaml
+.bedrock_agentcore.yaml
+**/.bedrock_agentcore/
+.agentcore/
+
+# misc
+.DS_Store
+
+# Evaluation output (traffic reports contain user identifiers and costs — do not commit)
+eval/results/
+eval/scenarios/runs/
+
+# Hosted UI CDK build state (account-specific — do not commit)
+ui-infra/cdk.out/
+ui-infra/cdk.context.json
+ui-infra/outputs.json
+ui-infra/node_modules/
+
+# Internal enhancement tracker (not part of the published sample)
+ENHANCEMENTS.md
+
+# E16 gateway interceptor build output
+gateway/build/
+
+# E16 API token from scripts/get_api_token.py (never commit)
+.api-token
+
+# E16 gateway deploy record (ids for teardown; account-specific)
+gateway/.deployed.json
+gateway/.deployed.json.tmp
